@@ -290,6 +290,53 @@ fn adapter_servers(index: u32) -> Vec<String> {
     .collect()
 }
 
+#[test]
+#[ignore = "requires an isolated Windows test host and signed Wintun"]
+fn lookup_without_an_nrpt_rule() -> Result<(), Box<dyn std::error::Error>> {
+  use std::net::UdpSocket;
+  let adapter = Adapter::create()?;
+  let index = adapter.index;
+  let run = |script: &str| {
+    let out = std::process::Command::new("powershell.exe")
+      .args(["-NoProfile","-NonInteractive","-Command",script]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+  };
+  run(&format!("Set-DnsClientServerAddress -ErrorAction Stop -InterfaceIndex {index} -ServerAddresses ('198.18.0.99','fd42:1235::99')"));
+  let baseline = adapter_servers(index);
+  assert!(baseline.iter().any(|s| s == "fd42:1235::99"));
+  let mut config = environment(index);
+  config.retain(|(key,_)| key != "CISCO_SPLIT_DNS");
+  config.iter_mut().find(|(key,_)| key=="INTERNAL_IP4_DNS").unwrap().1 = Some("192.0.2.2 198.18.0.53 fd42:1235::53".into());
+  let key = format!(r"SOFTWARE\GP Connect\Tests\Network{}", uuid::Uuid::new_v4().simple());
+  let mut net = NetworkConfigurator::new(&key)?;
+  net.configure("connect",&config)?;
+  run(&format!("$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | Where-Object Comment -eq 'GPConnectJournal:{key}' | ForEach-Object {{ Remove-DnsClientNrptRule -Name $_.Name -Force }}; if (Get-DnsClientNrptPolicy -Effective | Where-Object {{ $_.Namespace -contains '.' }}) {{ throw 'Unexpected root rule' }}"));
+  let socket = UdpSocket::bind("192.0.2.2:53")?;
+  socket.set_read_timeout(Some(std::time::Duration::from_secs(20)))?;
+  let server = std::thread::spawn(move || -> io::Result<()> {
+    let mut buf = [0u8; 2048];
+    let qname = b"\x0bsupport-dns\x04test\x00\x00\x01\x00\x01";
+    loop {
+      let (n,from) = socket.recv_from(&mut buf)?;
+      if n < 12 + qname.len() || &buf[12..12+qname.len()] != qname { continue; }
+      let mut answer = buf[..2].to_vec();
+      answer.extend_from_slice(&[0x81,0x80,0,1,0,1,0,0,0,0]);
+      answer.extend_from_slice(qname);
+      answer.extend_from_slice(&[0xc0,0x0c,0,1,0,1,0,0,0,0,0,4,198,51,100,55]);
+      socket.send_to(&answer,from)?;
+      return Ok(());
+    }
+  });
+  let result = run("(Resolve-DnsName support-dns.test. -Type A -DnsOnly -NoHostsFile -ErrorAction Stop).IPAddress");
+  assert_eq!(result.trim(), "198.51.100.55");
+  server.join().unwrap()?;
+  net.configure("disconnect",&[])?;
+  assert_eq!(adapter_servers(index),baseline);
+  println!("PASS: Windows resolved the fixture hostname through adapter DNS with no effective catch-all rule and restored pre-existing static IPv4 and IPv6 settings");
+  Ok(())
+}
+
 fn check_adapter_resolvers(index: u32, key: &str) -> io::Result<()> {
   let split = environment(index);
   let mut full = split.clone();

@@ -19,4 +19,4 @@ jobs:
           if ((Get-FileHash $zip).Hash -ne '07C256185D6EE3652E09FA55C0B673E2624B565E02C4B9091C79CA7D2F24EF51') { throw 'Wintun checksum mismatch' }
           Expand-Archive $zip $env:RUNNER_TEMP
           $env:GP_TEST_WINTUN_DLL = Join-Path $env:RUNNER_TEMP 'wintun/bin/amd64/wintun.dll'
-          cargo +1.97.0 test --locked -p gpvpnc --test windows_network -- --ignored --nocapture
+          cargo +1.97.0 test --locked -p gpvpnc --test windows_network -- --ignored --nocapture --test-threads=1
