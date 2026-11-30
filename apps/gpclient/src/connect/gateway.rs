@@ -83,7 +83,7 @@ impl ConnectHandler<'_> {
   pub(super) async fn try_cached_cookie(&self, server: &str) -> Option<anyhow::Result<()>> {
     let path = cookie_cache_path(self.args)?;
     let host_id = self.os_profile.borrow().host_identity().host_id().to_string();
-    let stored = cookie_store::load(&path, server, &host_id)?;
+    let stored = cookie_store::load(&path, server, &host_id, self.args.user.as_deref())?;
     if !stored.auth_cookie.can_authenticate_gateway() {
       cookie_store::clear(&path);
       return None;
@@ -145,7 +145,7 @@ impl ConnectHandler<'_> {
     }
     let path = cookie_cache_path(self.args)?;
     let host_id = self.os_profile.borrow().host_identity().host_id().to_string();
-    let stored = cookie_store::load(&path, server, &host_id)?;
+    let stored = cookie_store::load(&path, server, &host_id, self.args.user.as_deref())?;
     if !stored.auth_cookie.can_authenticate_gateway() {
       cookie_store::clear(&path);
       return None;
