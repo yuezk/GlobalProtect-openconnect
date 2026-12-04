@@ -34,4 +34,6 @@ package() {
   cd "$pkgname-$pkgver"
 
   make install DESTDIR="$pkgdir"
+  install -d "$pkgdir/usr/share/gpclient"
+  install -m 644 packaging/files/usr/share/gpclient/i3.conf "$pkgdir/usr/share/gpclient/"
 }

@@ -80,6 +80,12 @@ For the development version from the main branch, use the AUR package.
 yay -S globalprotect-openconnect-git
 ```
 
+To open GP Connect windows, including Settings, centered at their default sizes in i3, add the following line to your i3 config (usually `~/.config/i3/config`) and run `i3-msg reload`. The rule covers both Native Shell and Tauri.
+
+```i3
+include /usr/share/gpclient/i3.conf
+```
+
 ### Debian / Ubuntu
 
 #### Ubuntu PPA

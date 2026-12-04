@@ -39,6 +39,8 @@ pub mod rendering_recovery;
 #[cfg(windows)]
 #[path = "windows/user_process.rs"]
 pub mod user_process;
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+pub mod xembed_tray;
 
 #[cfg(windows)]
 #[path = "windows/desktop_auth.rs"]
