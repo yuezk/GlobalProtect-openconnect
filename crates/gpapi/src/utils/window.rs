@@ -91,102 +91,33 @@ mod tests {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod unix {
-  use std::{process::ExitStatus, time::Duration};
-
-  use anyhow::bail;
   use gtk::{
     EventBox,
-    glib::{self, Cast},
-    traits::{EventBoxExt, GtkWindowExt, WidgetExt},
+    glib::CastNone,
+    traits::{EventBoxExt, GtkWindowExt},
   };
-  use log::info;
+  use log::warn;
   use tauri::WebviewWindow;
-  use tokio::process::Command;
-
-  /// Wrapper to mark a non-Send closure as Send for dispatch to the GTK main thread.
-  ///
-  /// SAFETY: The caller must ensure the closure is only executed on the GTK main
-  /// thread. This is guaranteed by `glib::MainContext::default().invoke()`.
-  struct SendFn(Box<dyn FnOnce()>);
-  unsafe impl Send for SendFn {}
-
-  impl SendFn {
-    fn invoke(self) {
-      (self.0)();
-    }
-  }
 
   pub fn raise_window(win: &WebviewWindow) -> anyhow::Result<()> {
-    let is_wayland = std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland";
-
-    if is_wayland {
-      let gtk_win = win.gtk_window()?;
-
-      // GTK operations must run on the main thread. When this function is called
-      // from a background thread (e.g., rspc handler on a tokio worker), calling
-      // GTK widget methods directly causes crashes in GTK's CSS subsystem
-      // (gtk_css_value_inherit_free assertion failure). Dispatch to the main
-      // thread via glib::MainContext to ensure thread safety.
-      let send_fn = SendFn(Box::new(move || {
-        if let Some(header) = gtk_win.titlebar() {
-          let _ = header.downcast::<EventBox>().map(|event_box| {
-            event_box.set_above_child(false);
-          });
+    let window = win.clone();
+    win.run_on_main_thread(move || {
+      let gtk_window = match window.gtk_window() {
+        Ok(gtk_window) => gtk_window,
+        Err(error) => {
+          warn!("Could not present window {}: {error}", window.label());
+          return;
         }
+      };
 
-        gtk_win.hide();
-        gtk_win.show_all();
-      }));
-
-      glib::MainContext::default().invoke(move || send_fn.invoke());
-    } else {
-      if !win.is_visible()? {
-        win.show()?;
+      // Tao uses an EventBox as the titlebar for undecorated Wayland windows.
+      if let Some(titlebar) = gtk_window.titlebar().and_downcast::<EventBox>() {
+        titlebar.set_above_child(false);
       }
-      let title = win.title()?;
-      tokio::spawn(async move {
-        if let Err(err) = wmctrl_raise_window(&title).await {
-          info!("Window not raised: {}", err);
-        }
-      });
-    }
 
-    // Calling window.show() on window object will cause the menu to be shown.
-    // We need to hide it again.
+      gtk_window.present_with_time(gtk::current_event_time());
+    })?;
     win.hide_menu()?;
-
     Ok(())
-  }
-
-  async fn wmctrl_raise_window(title: &str) -> anyhow::Result<()> {
-    let mut counter = 0;
-
-    loop {
-      if let Ok(exit_status) = wmctrl_try_raise_window(title).await {
-        if exit_status.success() {
-          info!("Window raised after {} attempts", counter + 1);
-          return Ok(());
-        }
-      }
-
-      if counter >= 10 {
-        bail!("Failed to raise window: {}", title)
-      }
-
-      counter += 1;
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  }
-
-  async fn wmctrl_try_raise_window(title: &str) -> anyhow::Result<ExitStatus> {
-    let exit_status = Command::new("wmctrl")
-      .arg("-F")
-      .arg("-a")
-      .arg(title)
-      .spawn()?
-      .wait()
-      .await?;
-
-    Ok(exit_status)
   }
 }

@@ -34,7 +34,6 @@ pkgbase = globalprotect-openconnect-git
 	depends = shared-mime-info
 	depends = desktop-file-utils
 	depends = xdg-utils
-	optdepends = wmctrl: for window management
 	provides = globalprotect-openconnect
 	provides = gpclient
 	provides = gpservice
