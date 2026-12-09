@@ -3,6 +3,56 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::PathBuf;
 
+/// The desktop launcher's activation context for a single open request.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopActivation {
+  startup_id: Option<String>,
+  wayland_token: Option<String>,
+}
+
+impl std::fmt::Debug for DesktopActivation {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.debug_struct("DesktopActivation").finish_non_exhaustive()
+  }
+}
+
+impl DesktopActivation {
+  pub(crate) fn from_environment() -> Option<Self> {
+    let activation = Self {
+      startup_id: std::env::var("DESKTOP_STARTUP_ID").ok(),
+      wayland_token: std::env::var("XDG_ACTIVATION_TOKEN").ok(),
+    };
+    (activation.startup_id.is_some() || activation.wayland_token.is_some()).then_some(activation)
+  }
+
+  pub fn startup_id(&self) -> Option<&str> {
+    self
+      .startup_id
+      .as_deref()
+      .filter(|id| !id.is_empty() && !id.contains('\0'))
+  }
+
+  pub fn wayland_token(&self) -> Option<&str> {
+    // Older Wayland launchers pass the token in DESKTOP_STARTUP_ID.
+    self
+      .wayland_token
+      .as_deref()
+      .filter(|token| !token.is_empty() && !token.contains('\0'))
+      .or_else(|| self.startup_id())
+  }
+
+  pub fn x11_timestamp(&self) -> Option<u32> {
+    self
+      .startup_id()?
+      .rsplit_once("_TIME")?
+      .1
+      .parse()
+      .ok()
+      .filter(|time| *time != 0)
+  }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]

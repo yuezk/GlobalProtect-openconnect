@@ -452,7 +452,7 @@ impl<'a> WebviewAuthenticator<'a> {
     }
 
     use gpapi::utils::window::WindowExt;
-    let result = auth_window.raise();
+    let result = auth_window.raise(None);
 
     if let Err(err) = result {
       warn!("Failed to raise window: {}", err);

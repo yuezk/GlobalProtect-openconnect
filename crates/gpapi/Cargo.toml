@@ -64,6 +64,7 @@ oslog = { version = "0.2", default-features = false, optional = true }
 # Dependencies for Linux and other OSes only
 [target.'cfg(not(any(target_os="macos", target_os="windows")))'.dependencies]
 gtk = { version = "0.18", optional = true }
+gdkwayland-sys = { version = "0.18", optional = true }
 
 [target.'cfg(any(target_os="linux", target_os="freebsd", target_os="openbsd"))'.dependencies]
 directories = { workspace = true, optional = true }
@@ -89,7 +90,7 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = ["desktop"]
 desktop = ["tokio/process", "tokio/signal", "dep:directories", "dep:nix", "dep:uzers", "dep:netdev", "dep:whoami", "dep:dns-lookup", "dep:socket2", "dep:libloading"]
-tauri = ["desktop", "dep:tauri", "dep:gtk", "dep:os_info"]
+tauri = ["desktop", "dep:tauri", "dep:gtk", "dep:gdkwayland-sys", "dep:os_info"]
 clap = ["desktop", "dep:clap", "dep:clap-verbosity-flag"]
 webview-auth = []
 openssl-tests = ["dep:openssl"]

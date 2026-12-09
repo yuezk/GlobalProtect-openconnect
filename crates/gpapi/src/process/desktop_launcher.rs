@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::{CommandExt, gui_launcher::GuiLauncher};
+use crate::gui::DesktopActivation;
 use crate::service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential};
 
 /// Owns the desktop GUI and its privileged service without leaving the desktop session.
@@ -46,13 +47,11 @@ impl<'a> DesktopLauncher<'a> {
       );
       return Ok(false);
     }
-    Ok(
-      client
-        .post(format!("{endpoint}/active-gui"))
-        .send()
-        .await
-        .is_ok_and(|r| r.status().is_success()),
-    )
+    let mut request = client.post(format!("{endpoint}/active-gui"));
+    if let Some(activation) = DesktopActivation::from_environment() {
+      request = request.json(&activation);
+    }
+    Ok(request.send().await.is_ok_and(|r| r.status().is_success()))
   }
 
   #[cfg(target_os = "linux")]

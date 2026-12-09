@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use common::binary_paths;
 use gpapi::{
+  gui::DesktopActivation,
   os_profile::HostIdentity,
   service::{
     event::WsEvent,
@@ -195,6 +196,14 @@ impl WsServerContext {
   }
 
   pub async fn send_event(&self, event: WsEvent) {
+    self.broadcast_event(event, None).await;
+  }
+
+  pub async fn activate_gui(&self, activation: Option<DesktopActivation>) {
+    self.broadcast_event(WsEvent::ActiveGui, activation).await;
+  }
+
+  async fn broadcast_event(&self, event: WsEvent, activation: Option<DesktopActivation>) {
     let mut state = self.state.lock().await;
     if let WsEvent::VpnEnv(env) = &event {
       state.snapshot = env.clone();
@@ -219,6 +228,7 @@ impl WsServerContext {
         .send(ConnectionCommand::Send(ServerMessage::Event {
           revision,
           event: event.clone(),
+          activation: activation.clone(),
         }))
         .is_ok()
       {
@@ -499,6 +509,49 @@ mod tests {
     rx.recv().await.unwrap();
     context.commit_connection(&permit, &control).await.unwrap();
     (control, credential.session_id(), prepared.generation, rx)
+  }
+
+  #[tokio::test]
+  async fn active_gui_forwards_the_launch_context_once() {
+    let (context, registry) = context();
+    let (_control, _, _, mut commands) = attach(&context, &registry).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/active-gui", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, crate::routes::routes(context)).await });
+    let client = gpapi::utils::request::client_builder().no_proxy().build().unwrap();
+
+    let response = client
+      .post(&endpoint)
+      .json(&serde_json::json!({
+        "startupId": "launcher_TIME1234",
+        "waylandToken": "compositor-token"
+      }))
+      .send()
+      .await
+      .unwrap();
+    assert!(response.status().is_success());
+
+    let ConnectionCommand::Send(ServerMessage::Event {
+      event: WsEvent::ActiveGui,
+      activation: Some(activation),
+      ..
+    }) = commands.try_recv().unwrap()
+    else {
+      panic!("expected the GUI activation with the original launch context");
+    };
+    assert_eq!(activation.x11_timestamp(), Some(1234));
+    assert_eq!(activation.wayland_token(), Some("compositor-token"));
+
+    assert!(client.post(&endpoint).send().await.unwrap().status().is_success());
+    assert!(matches!(
+      commands.try_recv(),
+      Ok(ConnectionCommand::Send(ServerMessage::Event {
+        event: WsEvent::ActiveGui,
+        activation: None,
+        ..
+      }))
+    ));
+    server.abort();
   }
 
   #[tokio::test]

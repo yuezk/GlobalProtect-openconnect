@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::hip::HipApprovalStatus;
 use crate::service::{event::WsEvent, request::WsRequest, vpn_env::VpnEnv, vpnc_script::VpncScriptMetadata};
+use crate::{gui::DesktopActivation, hip::HipApprovalStatus};
 
 use super::{MAX_PLAINTEXT, MAX_SERVICE_MESSAGE, ServiceErrorCode, TransportError};
 
@@ -32,6 +32,8 @@ pub enum ServerMessage {
   Event {
     revision: u64,
     event: WsEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<DesktopActivation>,
   },
   Snapshot {
     current_revision: u64,
@@ -146,6 +148,34 @@ mod tests {
   };
 
   use super::*;
+
+  #[test]
+  fn gui_activation_decodes_legacy_events_and_preserves_the_launch_context() {
+    let legacy = br#"{"type":"event","data":{"revision":7,"event":"ActiveGui"}}"#;
+    let message: ServerMessage = decode(legacy).unwrap();
+    assert!(matches!(
+      message,
+      ServerMessage::Event {
+        event: WsEvent::ActiveGui,
+        activation: None,
+        ..
+      }
+    ));
+    assert_eq!(encode(&message).unwrap(), legacy);
+
+    let updated = br#"{"type":"event","data":{"revision":8,"event":"ActiveGui","activation":{"startupId":"launcher_TIME1234","waylandToken":"token"}}}"#;
+    let message: ServerMessage = decode(updated).unwrap();
+    let ServerMessage::Event {
+      event: WsEvent::ActiveGui,
+      activation: Some(activation),
+      ..
+    } = message
+    else {
+      panic!("expected the activation context");
+    };
+    assert_eq!(activation.x11_timestamp(), Some(1234));
+    assert_eq!(activation.wayland_token(), Some("token"));
+  }
 
   #[test]
   fn rejects_oversized_messages() {
