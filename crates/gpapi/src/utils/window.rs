@@ -94,7 +94,7 @@ mod unix {
   use gtk::{
     EventBox,
     glib::CastNone,
-    traits::{EventBoxExt, GtkWindowExt},
+    traits::{EventBoxExt, GtkWindowExt, WidgetExt},
   };
   use log::warn;
   use tauri::WebviewWindow;
@@ -115,7 +115,12 @@ mod unix {
         titlebar.set_above_child(false);
       }
 
-      gtk_window.present_with_time(gtk::current_event_time());
+      let timestamp = gtk::current_event_time();
+      if !gtk_window.is_visible() {
+        // Show WebKit and its GTK containers along with the toplevel.
+        gtk_window.show_all();
+      }
+      gtk_window.present_with_time(timestamp);
     })?;
     win.hide_menu()?;
     Ok(())
