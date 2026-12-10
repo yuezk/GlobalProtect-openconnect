@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::path::PathBuf;
 
-/// The desktop launcher's activation context for a single open request.
+/// The desktop activation context for a single open request.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopActivation {
@@ -18,6 +18,14 @@ impl std::fmt::Debug for DesktopActivation {
 }
 
 impl DesktopActivation {
+  /// A tray host supplies the activation ID for the display server handling its click.
+  pub fn from_tray_token(token: String) -> Self {
+    Self {
+      startup_id: Some(token),
+      wayland_token: None,
+    }
+  }
+
   pub(crate) fn from_environment() -> Option<Self> {
     let activation = Self {
       startup_id: std::env::var("DESKTOP_STARTUP_ID").ok(),
