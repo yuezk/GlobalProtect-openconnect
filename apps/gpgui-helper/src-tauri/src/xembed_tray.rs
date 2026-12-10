@@ -1,5 +1,5 @@
 //! GTK 3 owns the XEmbed plug and menu on the user session's X11 display.
-use gpapi::process::xembed_tray::{MenuEntry, Request};
+use gpapi::process::xembed_tray::{ActionEvent, MenuEntry, Request};
 use gtk::{
   glib::{self, translate::ToGlibPtr},
   prelude::*,
@@ -7,6 +7,7 @@ use gtk::{
 use std::{
   cell::RefCell,
   io::{self, BufRead, Cursor, Write},
+  num::NonZeroU32,
   ptr,
   rc::Rc,
 };
@@ -110,10 +111,11 @@ fn apply(icon: &StatusIcon, menu: &RefCell<gtk::Menu>, request: Request) -> anyh
       png,
       tooltip,
       menu: entries,
+      include_timestamp,
     } => {
       icon.set_property("tooltip-text", tooltip);
       menu.borrow().popdown();
-      *menu.borrow_mut() = build_menu(entries);
+      *menu.borrow_mut() = build_menu(entries, include_timestamp);
       png
     }
     Request::Icon(png) => png,
@@ -124,7 +126,7 @@ fn apply(icon: &StatusIcon, menu: &RefCell<gtk::Menu>, request: Request) -> anyh
   Ok(())
 }
 
-fn build_menu(entries: Vec<MenuEntry>) -> gtk::Menu {
+fn build_menu(entries: Vec<MenuEntry>, include_timestamp: bool) -> gtk::Menu {
   let menu = gtk::Menu::new();
   for entry in entries {
     let item = match entry {
@@ -150,6 +152,7 @@ fn build_menu(entries: Vec<MenuEntry>) -> gtk::Menu {
         };
         item.set_sensitive(enabled);
         item.connect_activate(move |item| {
+          let timestamp = NonZeroU32::new(gtk::current_event_time());
           if let Some(checked) = checked {
             let item = item.downcast_ref::<gtk::CheckMenuItem>().expect("checkable tray item");
             // GTK toggles before this handler. Restoring the model's check emits
@@ -162,8 +165,16 @@ fn build_menu(entries: Vec<MenuEntry>) -> gtk::Menu {
               return;
             }
           }
+          let event = if include_timestamp {
+            ActionEvent::Click {
+              id: id.clone(),
+              timestamp,
+            }
+          } else {
+            ActionEvent::Id(id.clone())
+          };
           let mut output = io::stdout().lock();
-          let sent = serde_json::to_writer(&mut output, &id)
+          let sent = serde_json::to_writer(&mut output, &event)
             .map_err(io::Error::other)
             .and_then(|()| output.write_all(b"\n"))
             .and_then(|()| output.flush());
@@ -176,7 +187,7 @@ fn build_menu(entries: Vec<MenuEntry>) -> gtk::Menu {
       MenuEntry::Submenu { label, enabled, items } => {
         let item = gtk::MenuItem::with_label(&label);
         item.set_sensitive(enabled);
-        item.set_submenu(Some(&build_menu(items)));
+        item.set_submenu(Some(&build_menu(items, include_timestamp)));
         item
       }
     };

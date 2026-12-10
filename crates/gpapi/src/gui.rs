@@ -1,7 +1,7 @@
 //! Desktop GUI selection shared by launchers, installers and settings.
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::path::PathBuf;
+use std::{num::NonZeroU32, path::PathBuf};
 
 /// The desktop activation context for a single open request.
 #[derive(Clone, Serialize, Deserialize)]
@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub struct DesktopActivation {
   startup_id: Option<String>,
   wayland_token: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  x11_timestamp: Option<NonZeroU32>,
 }
 
 impl std::fmt::Debug for DesktopActivation {
@@ -23,6 +25,15 @@ impl DesktopActivation {
     Self {
       startup_id: Some(token),
       wayland_token: None,
+      x11_timestamp: None,
+    }
+  }
+
+  pub fn from_x11_timestamp(timestamp: NonZeroU32) -> Self {
+    Self {
+      startup_id: None,
+      wayland_token: None,
+      x11_timestamp: Some(timestamp),
     }
   }
 
@@ -30,6 +41,7 @@ impl DesktopActivation {
     let activation = Self {
       startup_id: std::env::var("DESKTOP_STARTUP_ID").ok(),
       wayland_token: std::env::var("XDG_ACTIVATION_TOKEN").ok(),
+      x11_timestamp: None,
     };
     (activation.startup_id.is_some() || activation.wayland_token.is_some()).then_some(activation)
   }
@@ -51,6 +63,9 @@ impl DesktopActivation {
   }
 
   pub fn x11_timestamp(&self) -> Option<u32> {
+    if let Some(timestamp) = self.x11_timestamp {
+      return Some(timestamp.get());
+    }
     self
       .startup_id()?
       .rsplit_once("_TIME")?
