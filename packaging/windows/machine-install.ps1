@@ -255,6 +255,26 @@ function Restore-InstallationMetadata {
   elseif (Test-Path -LiteralPath $shortcutPath) { Remove-Item -LiteralPath $shortcutPath -Force }
 }
 
+function Remove-OwnedLoginItem {
+  # Elevation can run the uninstaller under a different account from the desktop user.
+  $gui = Join-Path $destination 'gpgui.exe'
+  $commands = @("`"$gui`"", "`"\\?\$gui`"")
+  foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) {
+    if ($sid -notmatch '^S-1-(5-21|12-1)-[0-9-]+$') { continue }
+    $run = $null
+    try {
+      $run = [Microsoft.Win32.Registry]::Users.OpenSubKey("$sid\Software\Microsoft\Windows\CurrentVersion\Run", $true)
+      if ($run -and $run.GetValue('GP Connect', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames) -in $commands) {
+        $run.DeleteValue('GP Connect', $false)
+      }
+    } catch {
+      Write-Warning "Could not remove a GP Connect startup entry: $($_.Exception.Message)"
+    } finally {
+      if ($run) { $run.Dispose() }
+    }
+  }
+}
+
 function Remove-OwnedCallback {
   $callback = 'HKCU:\Software\Classes\globalprotectcallback'
   $commandKey = "$callback\shell\open\command"
@@ -456,6 +476,7 @@ try {
     if (Test-Path $uninstallKey) { Remove-Item $uninstallKey -Recurse -Force }
     if (Test-Path $recoveryKey) { Remove-Item $recoveryKey -Force }
     Remove-OwnedCallback
+    Remove-OwnedLoginItem
     Write-Host 'Removed GP Connect. User settings and service logs are kept.'
   }
 } catch {
