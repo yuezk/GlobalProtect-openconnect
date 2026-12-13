@@ -14,7 +14,7 @@ use clap::Args;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd", test))]
 use common::binary_paths;
 use directories::ProjectDirs;
-use gpapi::process::desktop_launcher::DesktopLauncher;
+use gpapi::process::{desktop_launcher::DesktopLauncher, gui_launcher::GuiLaunchMode};
 use log::info;
 
 #[derive(Args)]
@@ -22,7 +22,7 @@ pub(crate) struct LaunchGuiArgs {
   #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   #[arg(
     required = false,
-    conflicts_with = "minimized",
+    conflicts_with_all = ["minimized", "autostart"],
     value_parser = parse_auth_callback,
     help = "The external-browser authentication callback URL"
   )]
@@ -37,6 +37,8 @@ pub(crate) struct LaunchGuiArgs {
   interface: Option<gpapi::gui::GuiVariant>,
   #[arg(long, help = "Launch the GUI minimized")]
   minimized: bool,
+  #[arg(long, hide = true, conflicts_with = "minimized")]
+  autostart: bool,
 }
 
 impl LaunchGuiArgs {
@@ -75,7 +77,14 @@ impl<'a> LaunchGuiHandler<'a> {
     let dirs =
       ProjectDirs::from("com.yuezk", "GlobalProtect-openconnect", "gpclient").context("Failed to get project dirs")?;
     let lock_dir = gui_lock_dir(dirs.runtime_dir());
-    let launcher = DesktopLauncher::new(env!("CARGO_PKG_VERSION")).minimized(self.args.minimized);
+    let mode = if self.args.autostart {
+      GuiLaunchMode::Autostart
+    } else if self.args.minimized {
+      GuiLaunchMode::Minimized
+    } else {
+      GuiLaunchMode::Manual
+    };
+    let launcher = DesktopLauncher::new(env!("CARGO_PKG_VERSION")).mode(mode);
     #[cfg(target_os = "linux")]
     let launcher = launcher.interface(self.args.interface);
     let log_file = dirs.data_dir().join("gpclient.log");
@@ -210,6 +219,7 @@ mod tests {
       #[cfg(target_os = "linux")]
       interface: None,
       minimized: false,
+      autostart: false,
     };
     let handler = LaunchGuiHandler::new(&args);
     let starts = std::cell::Cell::new(0);

@@ -18,7 +18,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::{CommandExt, gui_launcher::GuiLauncher};
+use super::{
+  CommandExt,
+  gui_launcher::{GuiLaunchMode, GuiLauncher},
+};
 use crate::gui::DesktopActivation;
 use crate::service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential};
 
@@ -27,7 +30,7 @@ pub struct DesktopLauncher<'a> {
   version: &'a str,
   #[cfg(target_os = "linux")]
   interface: Option<crate::gui::GuiVariant>,
-  minimized: bool,
+  mode: GuiLaunchMode,
   log_file: Option<String>,
 }
 
@@ -37,6 +40,10 @@ impl<'a> DesktopLauncher<'a> {
     let Ok(endpoint) = crate::utils::endpoint::http_endpoint().await else {
       return Ok(false);
     };
+    self.activate_or_reject_at(&endpoint).await
+  }
+
+  async fn activate_or_reject_at(&self, endpoint: &str) -> anyhow::Result<bool> {
     let client = crate::utils::request::client_builder().no_proxy().build()?;
     #[cfg(target_os = "linux")]
     if self.interface.is_some() {
@@ -46,6 +53,16 @@ impl<'a> DesktopLauncher<'a> {
         "GP Connect is already running. Quit GP Connect and run this command again."
       );
       return Ok(false);
+    }
+    if self.mode != GuiLaunchMode::Manual {
+      // A late login entry must not raise a session restored to the tray.
+      return Ok(
+        client
+          .get(format!("{endpoint}/health"))
+          .send()
+          .await
+          .is_ok_and(|r| r.status().is_success()),
+      );
     }
     let mut request = client.post(format!("{endpoint}/active-gui"));
     if let Some(activation) = DesktopActivation::from_environment() {
@@ -65,13 +82,13 @@ impl<'a> DesktopLauncher<'a> {
       version,
       #[cfg(target_os = "linux")]
       interface: None,
-      minimized: false,
+      mode: GuiLaunchMode::Manual,
       log_file: None,
     }
   }
 
-  pub fn minimized(mut self, minimized: bool) -> Self {
-    self.minimized = minimized;
+  pub fn mode(mut self, mode: GuiLaunchMode) -> Self {
+    self.mode = mode;
     self
   }
 
@@ -107,7 +124,7 @@ impl<'a> DesktopLauncher<'a> {
     let switch_listener = super::gui_switch::SwitchListener::new()?;
     let result = {
       let operation = async {
-        let mut minimized = self.minimized;
+        let mut mode = self.mode;
         #[cfg(target_os = "linux")]
         let mut explicit_interface = self.interface;
         let mut expecting_renewal = false;
@@ -162,7 +179,7 @@ impl<'a> DesktopLauncher<'a> {
               let variant = crate::gui::GuiVariant::Tauri;
               let launcher = GuiLauncher::new(self.version, Arc::new(credential), variant)
                 .envs(envs)
-                .minimized(minimized);
+                .mode(mode);
               let program = launcher
                 .resolve_program(&cancellation, crate::gui::GuiTheme::System)
                 .await?;
@@ -217,7 +234,7 @@ impl<'a> DesktopLauncher<'a> {
             Err(error) => return Err(recovery.terminal(error)),
             Ok(_) => {
               input.write_all(&[DESKTOP_GUI_EXITED]).await?;
-              minimized = false;
+              mode = GuiLaunchMode::Manual;
             }
           }
         }
@@ -285,6 +302,39 @@ mod tests {
   use std::io::Write;
 
   use super::*;
+
+  #[tokio::test]
+  async fn only_manual_launches_raise_an_existing_window() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::TcpListener;
+
+    for (mode, expected) in [
+      (GuiLaunchMode::Manual, "POST /active-gui"),
+      (GuiLaunchMode::Autostart, "GET /health"),
+      (GuiLaunchMode::Minimized, "GET /health"),
+    ] {
+      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+      let endpoint = format!("http://{}", listener.local_addr().unwrap());
+      let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        let request = lines.next_line().await.unwrap().unwrap();
+        while let Some(line) = lines.next_line().await.unwrap() {
+          if line.is_empty() {
+            break;
+          }
+        }
+        stream
+          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+          .await
+          .unwrap();
+        request
+      });
+      let launcher = DesktopLauncher::new("test").mode(mode);
+      assert!(launcher.activate_or_reject_at(&endpoint).await.unwrap());
+      assert_eq!(service.await.unwrap(), format!("{expected} HTTP/1.1"));
+    }
+  }
 
   #[test]
   fn desktop_log_starts_fresh_and_service_writes_preserve_gui_logs() {

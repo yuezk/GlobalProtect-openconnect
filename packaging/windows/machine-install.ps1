@@ -258,7 +258,7 @@ function Restore-InstallationMetadata {
 function Remove-OwnedLoginItem {
   # Elevation can run the uninstaller under a different account from the desktop user.
   $gui = Join-Path $destination 'gpgui.exe'
-  $commands = @("`"$gui`"", "`"\\?\$gui`"")
+  $commands = @("`"$gui`" --autostart", "`"\\?\$gui`" --autostart")
   foreach ($sid in [Microsoft.Win32.Registry]::Users.GetSubKeyNames()) {
     if ($sid -notmatch '^S-1-(5-21|12-1)-[0-9-]+$') { continue }
     $run = $null

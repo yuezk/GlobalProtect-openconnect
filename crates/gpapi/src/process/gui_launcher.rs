@@ -14,12 +14,19 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{process::gui_helper_launcher::GuiHelperLauncher, service::transport::SessionCredential};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiLaunchMode {
+  Manual,
+  Autostart,
+  Minimized,
+}
+
 pub struct GuiLauncher<'a> {
   version: &'a str,
   variant: crate::gui::GuiVariant,
   programs: Vec<PathBuf>,
   credential: Arc<SessionCredential>,
-  minimized: bool,
+  mode: GuiLaunchMode,
   envs: Option<HashMap<String, String>>,
 }
 
@@ -38,7 +45,7 @@ impl<'a> GuiLauncher<'a> {
       variant,
       programs,
       credential,
-      minimized: false,
+      mode: GuiLaunchMode::Manual,
       envs: None,
     }
   }
@@ -48,8 +55,8 @@ impl<'a> GuiLauncher<'a> {
     self
   }
 
-  pub fn minimized(mut self, minimized: bool) -> Self {
-    self.minimized = minimized;
+  pub fn mode(mut self, mode: GuiLaunchMode) -> Self {
+    self.mode = mode;
     self
   }
 
@@ -110,8 +117,14 @@ impl<'a> GuiLauncher<'a> {
       cmd.env(crate::gui::FORCE_SHARED_MEMORY, "1");
     }
     cmd.arg("--service-credential-on-stdin");
-    if self.minimized {
-      cmd.arg("--minimized");
+    match self.mode {
+      GuiLaunchMode::Manual => {}
+      GuiLaunchMode::Autostart => {
+        cmd.arg("--autostart");
+      }
+      GuiLaunchMode::Minimized => {
+        cmd.arg("--minimized");
+      }
     }
     info!("Launching {}", program.display());
     super::desktop_child::launch_desktop_child(
@@ -334,12 +347,12 @@ impl<'a> GuiLauncher<'a> {
         .get_or_insert_with(|| std::env::vars().collect())
         .insert(super::gui_switch::READY_ENV.into(), path.to_string_lossy().into_owned());
     }
-    let minimized = self.minimized;
+    let mode = self.mode;
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
       GuiLauncher::new(&version, credential, variant)
         .envs(envs)
-        .minimized(minimized)
+        .mode(mode)
         .launch_program(&program, &task_cancel)
         .await
     });
@@ -382,8 +395,44 @@ mod tests {
       variant: crate::gui::GuiVariant::Tauri,
       programs,
       credential: Arc::new(SessionCredential::generate(Uuid::new_v4(), version).unwrap()),
-      minimized: false,
+      mode: GuiLaunchMode::Manual,
       envs: None,
+    }
+  }
+
+  #[tokio::test]
+  async fn forwards_manual_login_and_minimized_modes_to_the_gui() {
+    let dir = TempDir::new().unwrap();
+    let program = dir.path().join("gui");
+    let args = dir.path().join("args");
+    let mut gui = launcher(VERSION, vec![]);
+    let size = gui.credential.encode_frame().unwrap().len();
+    fs::write(
+      &program,
+      format!(
+        "#!/bin/sh\ndd bs=1 count={size} of=/dev/null 2>/dev/null || exit 1\nprintf '%s' \"$*\" > '{}'\n",
+        args.display()
+      ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    for (mode, suffix) in [
+      (GuiLaunchMode::Autostart, " --autostart"),
+      (GuiLaunchMode::Manual, ""),
+      (GuiLaunchMode::Minimized, " --minimized"),
+    ] {
+      gui = gui.mode(mode);
+      assert!(
+        gui
+          .launch_program(&program, &CancellationToken::new())
+          .await
+          .unwrap()
+          .success()
+      );
+      assert_eq!(
+        fs::read_to_string(&args).unwrap(),
+        format!("--service-credential-on-stdin{suffix}")
+      );
     }
   }
 

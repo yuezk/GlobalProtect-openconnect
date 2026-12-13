@@ -487,6 +487,13 @@ mod tests {
   }
 
   #[test]
+  #[cfg(unix)]
+  fn login_launch_has_a_distinct_mode() {
+    assert!(Cli::try_parse_from(["gpclient", "launch-gui", "--autostart"]).is_ok());
+    assert!(Cli::try_parse_from(["gpclient", "launch-gui", "--autostart", "--minimized"]).is_err());
+  }
+
+  #[test]
   #[cfg(target_os = "linux")]
   fn launch_gui_interface_accepts_minimized_launch_but_not_an_auth_callback() {
     for variant in ["tauri", "nsh"] {
