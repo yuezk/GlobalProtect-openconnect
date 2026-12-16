@@ -2287,7 +2287,6 @@ dependencies = [
  "gpapi",
  "log",
  "openconnect",
- "serde_json",
  "tokio",
  "uuid",
 ]

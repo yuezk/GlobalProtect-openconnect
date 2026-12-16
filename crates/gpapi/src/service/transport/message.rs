@@ -230,27 +230,17 @@ mod tests {
   }
 
   #[test]
-  fn full_configuration_and_large_metadata_fit_complete_snapshot_envelopes_at_the_budget() {
+  fn snapshot_envelopes_enforce_the_exact_transport_limit() {
     use crate::{
       service::{
         vpn_env::HostInfo,
         vpn_state::{ConnectedInfo, VpnState},
       },
-      session::desktop::tunnel::{
-        MAX_CONFIGURATION_BYTES, TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport,
-      },
+      session::desktop::tunnel::{TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport},
     };
     let mut configuration = TunnelConfiguration::default();
-    configuration.included_routes.items = vec!["r".repeat(1024); 15];
-    configuration.included_routes.items.push(String::new());
-    configuration.included_routes.total_count = 16;
-    let padding = MAX_CONFIGURATION_BYTES - serde_json::to_vec(&configuration).unwrap().len();
-    assert!(padding <= 1024);
-    *configuration.included_routes.items.last_mut().unwrap() = "r".repeat(padding);
-    assert_eq!(
-      serde_json::to_vec(&configuration).unwrap().len(),
-      MAX_CONFIGURATION_BYTES
-    );
+    configuration.included_routes.items = vec!["r".repeat(1024); 20];
+    configuration.included_routes.total_count = 20;
     let gateway = Gateway::new("Gateway".repeat(20), "vpn.example.com".into());
     let info = ConnectInfo::new("portal.example.com".into(), gateway.clone(), vec![gateway; 32]);
     let snapshot = VpnEnv {
