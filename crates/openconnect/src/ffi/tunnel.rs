@@ -10,7 +10,8 @@ use crate::{
 
 const TEXT_LIMIT: usize = 1024;
 const COPY_BUDGET: usize = 16 * 1024;
-const LIST_LIMIT: usize = 256;
+// Charge for quotes and a separator so even empty entries consume budget.
+const LIST_ENTRY_OVERHEAD: usize = 3;
 
 #[repr(C)]
 struct SplitInclude {
@@ -85,11 +86,12 @@ impl CopyBudget {
   fn push(&mut self, list: &mut NativeList, bytes: &[u8]) {
     list.total_count = list.total_count.saturating_add(1);
     // Retain whole list entries; the native list is not a user-owned buffer.
-    if list.items.len() >= LIST_LIMIT || bytes.len() > TEXT_LIMIT || bytes.len() > self.remaining {
+    if bytes.len() > TEXT_LIMIT || bytes.len() + LIST_ENTRY_OVERHEAD > self.remaining {
       list.truncated = true;
       self.truncated = true;
       return;
     }
+    self.remaining -= LIST_ENTRY_OVERHEAD;
     let text = self.text(bytes);
     list.truncated |= text.len() != bytes.len();
     list.items.push(text);
@@ -244,6 +246,42 @@ mod tests {
   }
 
   #[test]
+  fn retains_all_450_routes_when_they_fit() {
+    let routes: Vec<_> = (0..450)
+      .map(|i| CString::new(format!("10.{}.{}.0/24", i / 256, i % 256)).unwrap())
+      .collect();
+    let mut nodes = Vec::with_capacity(routes.len());
+    for route in routes.iter().rev() {
+      nodes.push(SplitInclude {
+        route: route.as_ptr(),
+        next: nodes.last().map_or(std::ptr::null(), std::ptr::from_ref),
+      });
+    }
+    let raw = IpInfo {
+      split_includes: nodes.last().unwrap(),
+      ..empty_info()
+    };
+    let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
+    assert_eq!(snapshot.included_routes.total_count, 450);
+    assert_eq!(snapshot.included_routes.items.len(), 450);
+    assert_eq!(snapshot.included_routes.items[449], "10.1.193.0/24");
+    assert!(!snapshot.included_routes.truncated);
+    assert!(!snapshot.truncated);
+  }
+
+  #[test]
+  fn empty_entries_cannot_bypass_the_copy_budget() {
+    let mut budget = CopyBudget::new();
+    let mut list = NativeList::default();
+    for _ in 0..COPY_BUDGET {
+      budget.push(&mut list, b"");
+    }
+    assert_eq!(list.total_count as usize, COPY_BUDGET);
+    assert!(list.items.len() < COPY_BUDGET);
+    assert!(list.truncated);
+  }
+
+  #[test]
   fn observation_budget_keeps_whole_entries_and_counts_omitted_values() {
     let domain = CString::new(
       std::iter::repeat_n("example.internal", 2000)
@@ -262,7 +300,6 @@ mod tests {
     assert!(snapshot.ipv6.as_ref().unwrap().len() <= TEXT_LIMIT);
     assert_eq!(snapshot.search_domains.total_count, 2000);
     assert!(snapshot.search_domains.truncated);
-    assert!(snapshot.search_domains.items.len() <= LIST_LIMIT);
     assert!(
       snapshot
         .search_domains
