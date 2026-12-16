@@ -25,6 +25,8 @@ pub struct Configuration {
   pub netmask: Option<String>,
   pub ipv6: Option<String>,
   pub netmask6: Option<String>,
+  /// Whether the IPv4 or IPv6 address (including the netmask6 fallback) was shortened.
+  pub addresses_truncated: bool,
   pub server_ip: Option<String>,
   pub dns: NativeList,
   pub search_domains: NativeList,

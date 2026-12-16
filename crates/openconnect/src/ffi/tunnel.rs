@@ -112,12 +112,22 @@ impl CopyBudget {
 
 unsafe fn configuration(interface: *const c_char, raw: &IpInfo) -> Configuration {
   let mut budget = CopyBudget::new();
+  // Capture address completeness before copying diagnostic fields. GlobalProtect
+  // may supply the IPv6 address and prefix together in netmask6.
+  let ipv4 = unsafe { budget.optional(raw.addr) };
+  let ipv6 = unsafe { budget.optional(raw.addr6) };
+  let mut addresses_truncated = budget.truncated;
+  let netmask6 = unsafe { budget.optional(raw.netmask6) };
+  if ipv6.is_none() {
+    addresses_truncated = budget.truncated;
+  }
   let mut result = Configuration {
     interface: unsafe { budget.optional(interface) },
-    ipv4: unsafe { budget.optional(raw.addr) },
+    ipv4,
     netmask: unsafe { budget.optional(raw.netmask) },
-    ipv6: unsafe { budget.optional(raw.addr6) },
-    netmask6: unsafe { budget.optional(raw.netmask6) },
+    ipv6,
+    netmask6,
+    addresses_truncated,
     server_ip: unsafe { budget.optional(raw.gateway_addr) },
     mtu: u32::try_from(raw.mtu).ok().filter(|mtu| *mtu > 0),
     ..Configuration::default()
@@ -245,9 +255,8 @@ mod tests {
     assert!(!snapshot.truncated);
   }
 
-  #[test]
-  fn retains_all_450_routes_when_they_fit() {
-    let routes: Vec<_> = (0..450)
+  fn snapshot_with_routes(count: usize) -> Configuration {
+    let routes: Vec<_> = (0..count)
       .map(|i| CString::new(format!("10.{}.{}.0/24", i / 256, i % 256)).unwrap())
       .collect();
     let mut nodes = Vec::with_capacity(routes.len());
@@ -257,16 +266,45 @@ mod tests {
         next: nodes.last().map_or(std::ptr::null(), std::ptr::from_ref),
       });
     }
+    let address = CString::new("10.0.0.2").unwrap();
     let raw = IpInfo {
+      addr: address.as_ptr(),
       split_includes: nodes.last().unwrap(),
       ..empty_info()
     };
-    let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
+    unsafe { configuration(std::ptr::null(), &raw) }
+  }
+
+  #[test]
+  fn retains_all_450_routes_when_they_fit() {
+    let snapshot = snapshot_with_routes(450);
     assert_eq!(snapshot.included_routes.total_count, 450);
     assert_eq!(snapshot.included_routes.items.len(), 450);
     assert_eq!(snapshot.included_routes.items[449], "10.1.193.0/24");
     assert!(!snapshot.included_routes.truncated);
     assert!(!snapshot.truncated);
+  }
+
+  #[test]
+  fn route_truncation_preserves_address_completeness() {
+    let snapshot = snapshot_with_routes(2000);
+    assert!(snapshot.truncated && snapshot.included_routes.truncated);
+    assert!(!snapshot.addresses_truncated);
+  }
+
+  #[test]
+  fn shortened_netmask6_only_affects_addresses_when_used_as_the_ipv6_address() {
+    let mask = CString::new("x".repeat(TEXT_LIMIT + 1)).unwrap();
+    let address = CString::new("2001:db8::1").unwrap();
+    let mut raw = IpInfo {
+      netmask6: mask.as_ptr(),
+      ..empty_info()
+    };
+    assert!(unsafe { configuration(std::ptr::null(), &raw) }.addresses_truncated);
+    raw.addr6 = address.as_ptr();
+    let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
+    assert!(snapshot.truncated);
+    assert!(!snapshot.addresses_truncated);
   }
 
   #[test]
@@ -297,6 +335,7 @@ mod tests {
     };
     let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
     assert!(snapshot.truncated);
+    assert!(snapshot.addresses_truncated);
     assert!(snapshot.ipv6.as_ref().unwrap().len() <= TEXT_LIMIT);
     assert_eq!(snapshot.search_domains.total_count, 2000);
     assert!(snapshot.search_domains.truncated);
