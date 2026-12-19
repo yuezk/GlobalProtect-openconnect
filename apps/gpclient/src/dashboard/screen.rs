@@ -67,7 +67,7 @@ impl Screen {
       context.terminal.try_clone()?,
       context.output.clone(),
       context.saved_stdout.clone(),
-      context.saved_stdin_flags,
+      context.saved_stdin_flags.bits(),
     )?;
     let terminal = Terminal::new(CrosstermBackend::new(context.output.try_clone()?))?;
     let mut screen = Self {
