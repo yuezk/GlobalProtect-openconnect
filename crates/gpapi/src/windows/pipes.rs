@@ -102,7 +102,10 @@ fn client(name: &str, message: bool, impersonation: bool) -> io::Result<NamedPip
 }
 /// Verify the service before the first request permits it to impersonate this user.
 pub fn connect_service_admission() -> io::Result<NamedPipeClient> {
-  client(common::paths::SERVICE_PIPE, false, true)
+  connect_desktop_pipe(common::paths::SERVICE_PIPE)
+}
+pub fn connect_desktop_pipe(name: &str) -> io::Result<NamedPipeClient> {
+  client(name, false, true)
 }
 pub fn connect_service_worker(name: &str, message: bool) -> io::Result<NamedPipeClient> {
   client(name, message, false)

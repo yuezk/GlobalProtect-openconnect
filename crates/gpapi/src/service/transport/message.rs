@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::service::{event::WsEvent, request::WsRequest, vpn_env::VpnEnv, vpnc_script::VpncScriptMetadata};
+use crate::service::{event::ProtocolEvent, request::ServiceRequest, vpn_env::VpnEnv, vpnc_script::VpncScriptMetadata};
 use crate::{gui::DesktopActivation, hip::HipApprovalStatus};
 
 use super::{MAX_PLAINTEXT, MAX_SERVICE_MESSAGE, ServiceErrorCode, TransportError};
@@ -10,7 +10,7 @@ use super::{MAX_PLAINTEXT, MAX_SERVICE_MESSAGE, ServiceErrorCode, TransportError
 #[serde(tag = "type", content = "data", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ClientMessage {
   Attach { last_event_revision: Option<u64> },
-  Request { id: Uuid, request: WsRequest },
+  Request { id: Uuid, request: ServiceRequest },
   Resync { last_event_revision: u64 },
 }
 
@@ -31,7 +31,7 @@ pub enum ServerMessage {
   },
   Event {
     revision: u64,
-    event: WsEvent,
+    event: ProtocolEvent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activation: Option<DesktopActivation>,
   },
@@ -142,7 +142,7 @@ mod tests {
   use crate::{
     gateway::Gateway,
     service::{
-      request::{ConnectRequest, MAX_CLIENT_IDENTITY_DATA, WsRequest},
+      request::{ConnectRequest, MAX_CLIENT_IDENTITY_DATA, ServiceRequest},
       vpn_state::ConnectInfo,
     },
   };
@@ -156,7 +156,7 @@ mod tests {
     assert!(matches!(
       message,
       ServerMessage::Event {
-        event: WsEvent::ActiveGui,
+        event: ProtocolEvent::ActiveGui,
         activation: None,
         ..
       }
@@ -166,7 +166,7 @@ mod tests {
     let updated = br#"{"type":"event","data":{"revision":8,"event":"ActiveGui","activation":{"startupId":"launcher_TIME1234","waylandToken":"token"}}}"#;
     let message: ServerMessage = decode(updated).unwrap();
     let ServerMessage::Event {
-      event: WsEvent::ActiveGui,
+      event: ProtocolEvent::ActiveGui,
       activation: Some(activation),
       ..
     } = message
@@ -222,7 +222,7 @@ mod tests {
       .with_sslkey_data(Some(vec![b'k'; MAX_CLIENT_IDENTITY_DATA - certificate_size]));
     let message = ClientMessage::Request {
       id: Uuid::new_v4(),
-      request: WsRequest::Connect(Box::new(request)),
+      request: ServiceRequest::Connect(Box::new(request)),
     };
 
     let encoded = encode(&message).unwrap();

@@ -4,12 +4,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use gpapi::service::transport::{ServiceErrorCode, ServiceResult, SessionCredential};
+use gpapi::service::transport::{ServiceErrorCode, ServiceResult, ipc::SessionInfo};
 use thiserror::Error;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
-use crate::ws_connection::ConnectionControl;
+use crate::attachment::ConnectionControl;
 
 const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PENDING_SESSIONS: usize = 16;
@@ -19,7 +18,7 @@ pub struct HandshakePermit {
   pub session_id: Uuid,
   pub desktop_uid: Option<u32>,
   pub observed_generation: u64,
-  pub secret: Zeroizing<[u8; 32]>,
+
   token: Uuid,
   registry: Weak<SessionRegistry>,
 }
@@ -30,8 +29,6 @@ pub struct PreparedAttach {
 
 #[derive(Debug, Error)]
 pub enum SessionError {
-  #[error("credential belongs to another service instance")]
-  ServiceRestarted { service_instance_id: Uuid },
   #[error("session is unauthorized")]
   Unauthorized,
   #[error("too many pending sessions")]
@@ -66,8 +63,7 @@ struct SessionRecord {
   windows_identity: Option<Arc<gpapi::windows::PipeClientIdentity>>,
   non_tunnel: Option<AttachmentAttempt>,
   closed_attachment: Option<Uuid>,
-  secret: Zeroizing<[u8; 32]>,
-  product_version: String,
+
   desktop_uid: Option<u32>,
   edited_hip_report: Option<(Uuid, Arc<str>)>,
   edited_hip_upload: Option<(Uuid, String)>,
@@ -222,7 +218,28 @@ impl SessionRegistry {
     }
   }
 
-  pub fn issue(&self, product_version: &str, desktop_uid: Option<u32>) -> Result<Arc<SessionCredential>, SessionError> {
+  pub fn issue(&self, product_version: &str, desktop_uid: Option<u32>) -> Result<Arc<SessionInfo>, SessionError> {
+    let session_id = Uuid::new_v4();
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    let device_anchor = {
+      let anchor = (self.resolve_device_anchor)().map_err(|_| SessionError::Unavailable)?;
+      if !anchor.validate() {
+        return Err(SessionError::Unavailable);
+      }
+      Some(anchor)
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let device_anchor = None;
+    self.insert_session(session_id, desktop_uid)?;
+    Ok(Arc::new(SessionInfo {
+      service_instance_id: self.service_instance_id,
+      session_id,
+      product_version: product_version.into(),
+      device_anchor,
+    }))
+  }
+
+  fn insert_session(&self, session_id: Uuid, desktop_uid: Option<u32>) -> Result<(), SessionError> {
     let mut sessions = self.sessions.lock().map_err(|_| SessionError::Unavailable)?;
     let now = Instant::now();
     sessions.retain(|_, record| {
@@ -241,28 +258,14 @@ impl SessionRegistry {
       return Err(SessionError::TooManyPending);
     }
 
-    let credential =
-      SessionCredential::generate(self.service_instance_id, product_version).map_err(|_| SessionError::Unavailable)?;
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-    let credential = {
-      let anchor = (self.resolve_device_anchor)().map_err(|error| {
-        log::warn!("GUI device anchor unavailable: {error:#}");
-        SessionError::Unavailable
-      })?;
-      credential
-        .with_device_anchor(anchor)
-        .map_err(|_| SessionError::Unavailable)?
-    };
-    let credential = Arc::new(credential);
     sessions.insert(
-      credential.session_id(),
+      session_id,
       SessionRecord {
         #[cfg(windows)]
         windows_identity: None,
         non_tunnel: None,
         closed_attachment: None,
-        secret: Zeroizing::new(*credential.secret()),
-        product_version: credential.product_version().to_owned(),
+
         desktop_uid,
         edited_hip_report: None,
         edited_hip_upload: None,
@@ -274,7 +277,7 @@ impl SessionRegistry {
         },
       },
     );
-    Ok(credential)
+    Ok(())
   }
 
   #[cfg(windows)]
@@ -282,17 +285,17 @@ impl SessionRegistry {
     &self,
     product_version: &str,
     identity: Arc<gpapi::windows::PipeClientIdentity>,
-  ) -> Result<Arc<SessionCredential>, SessionError> {
-    let credential = self.issue(product_version, None)?;
-    // The credential is not published until its Windows owner is retained.
+  ) -> Result<Arc<SessionInfo>, SessionError> {
+    let session = self.issue(product_version, None)?;
+    // The session is not published until its Windows owner is retained.
     self
       .sessions
       .lock()
       .map_err(|_| SessionError::Unavailable)?
-      .get_mut(&credential.session_id())
+      .get_mut(&session.session_id())
       .ok_or(SessionError::Unauthorized)?
       .windows_identity = Some(identity);
-    Ok(credential)
+    Ok(session)
   }
 
   #[cfg(windows)]
@@ -326,25 +329,11 @@ impl SessionRegistry {
     sessions.is_empty()
   }
 
-  pub fn begin_handshake(
-    self: &Arc<Self>,
-    service_instance_id: Uuid,
-    session_id: Uuid,
-    product_version: &str,
-  ) -> Result<HandshakePermit, SessionError> {
-    if service_instance_id != self.service_instance_id {
-      return Err(SessionError::ServiceRestarted {
-        service_instance_id: self.service_instance_id,
-      });
-    }
-
+  pub fn begin_handshake(self: &Arc<Self>, session_id: Uuid) -> Result<HandshakePermit, SessionError> {
     let mut sessions = self.sessions.lock().map_err(|_| SessionError::Unavailable)?;
     let Some(record) = sessions.get_mut(&session_id) else {
       return Err(SessionError::Unauthorized);
     };
-    if record.product_version != product_version {
-      return Err(SessionError::Unauthorized);
-    }
 
     let token = Uuid::new_v4();
     let observed_generation = match &mut record.status {
@@ -380,7 +369,7 @@ impl SessionRegistry {
       session_id,
       desktop_uid: record.desktop_uid,
       observed_generation,
-      secret: Zeroizing::new(*record.secret),
+
       token,
       registry: Arc::downgrade(self),
     })
@@ -452,7 +441,7 @@ impl SessionRegistry {
     };
     match &mut record.status {
       SessionStatus::Pending { handshake_token, .. } if observed_generation == 0 && *handshake_token == Some(token) => {
-        sessions.remove(&session_id);
+        *handshake_token = None;
       }
       SessionStatus::Active {
         generation,
@@ -657,7 +646,7 @@ mod tests {
   use tokio::sync::mpsc;
 
   use super::*;
-  use crate::ws_connection::ConnectionCommand;
+  use crate::attachment::ConnectionCommand;
 
   fn control() -> ConnectionControl {
     let (tx, _rx) = mpsc::channel::<ConnectionCommand>(1);
@@ -678,21 +667,19 @@ mod tests {
 
   #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   #[test]
-  fn issued_credential_carries_the_resolved_device_anchor() {
+  fn issued_session_carries_the_resolved_device_anchor() {
     let registry = SessionRegistry::for_tests(Uuid::new_v4());
     let expected = (registry.resolve_device_anchor)().unwrap();
-    let credential = registry.issue("fixture", Some(1000)).unwrap();
-    assert_eq!(credential.device_anchor(), Some(&expected));
+    let session = registry.issue("fixture", Some(1000)).unwrap();
+    assert_eq!(session.device_anchor(), Some(&expected));
   }
 
   #[tokio::test]
   async fn attachment_replacement_cancels_preparation_and_retains_drain_until_release() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("fixture", None).unwrap();
-    let session = credential.session_id();
-    let first = registry
-      .begin_handshake(credential.service_instance_id(), session, "fixture")
-      .unwrap();
+    let session = registry.issue("fixture", None).unwrap();
+    let session = session.session_id();
+    let first = registry.begin_handshake(session).unwrap();
     let (tx, _rx) = mpsc::channel(4);
     let first_control = ConnectionControl::new(Uuid::new_v4(), tx).0;
     let old_id = first_control.connection_id();
@@ -705,9 +692,7 @@ mod tests {
     let drain = reservation.drain();
     let cancel = reservation.cancellation();
 
-    let next = registry
-      .begin_handshake(credential.service_instance_id(), session, "fixture")
-      .unwrap();
+    let next = registry.begin_handshake(session).unwrap();
     let (tx, _next_rx) = mpsc::channel(4);
     registry
       .commit_attach(&next, ConnectionControl::new(Uuid::new_v4(), tx).0)
@@ -745,11 +730,9 @@ mod tests {
   #[tokio::test]
   async fn scoped_stop_closes_attachment_to_delayed_starts_without_receipt_history() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("fixture", None).unwrap();
-    let session = credential.session_id();
-    let permit = registry
-      .begin_handshake(credential.service_instance_id(), session, "fixture")
-      .unwrap();
+    let session = registry.issue("fixture", None).unwrap();
+    let session = session.session_id();
+    let permit = registry.begin_handshake(session).unwrap();
     let (tx, _rx) = mpsc::channel(4);
     let connection = ConnectionControl::new(Uuid::new_v4(), tx).0;
     let id = connection.connection_id();
@@ -783,11 +766,9 @@ mod tests {
   #[tokio::test]
   async fn tunnel_reservation_survives_attachment_loss_but_non_tunnel_revocation_cancels() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("fixture", None).unwrap();
-    let session = credential.session_id();
-    let permit = registry
-      .begin_handshake(credential.service_instance_id(), session, "fixture")
-      .unwrap();
+    let session = registry.issue("fixture", None).unwrap();
+    let session = session.session_id();
+    let permit = registry.begin_handshake(session).unwrap();
     let (tx, _rx) = mpsc::channel(4);
     registry
       .commit_attach(&permit, ConnectionControl::new(Uuid::new_v4(), tx).0)
@@ -804,9 +785,7 @@ mod tests {
       ServiceResult::Accepted
     );
     drop(tunnel);
-    let permit = registry
-      .begin_handshake(credential.service_instance_id(), session, "fixture")
-      .unwrap();
+    let permit = registry.begin_handshake(session).unwrap();
     let (tx, _next_rx) = mpsc::channel(4);
     registry
       .commit_attach(&permit, ConnectionControl::new(Uuid::new_v4(), tx).0)
@@ -820,18 +799,14 @@ mod tests {
   }
 
   #[test]
-  fn credential_retains_verified_desktop_user_across_reconnect() {
+  fn session_retains_verified_desktop_user_across_reconnect() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("2.6.4", Some(1000)).unwrap();
-    let first = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let session = registry.issue("2.6.4", Some(1000)).unwrap();
+    let first = registry.begin_handshake(session.session_id()).unwrap();
     assert_eq!(first.desktop_uid, Some(1000));
     registry.commit_attach(&first, control()).unwrap();
 
-    let reconnect = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let reconnect = registry.begin_handshake(session.session_id()).unwrap();
     assert_eq!(reconnect.desktop_uid, Some(1000));
   }
 
@@ -859,12 +834,10 @@ mod tests {
     }
 
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let first_credential = registry.issue("2.6.4", Some(1000)).unwrap();
-    let second_credential = registry.issue("2.6.4", Some(1001)).unwrap();
-    for credential in [&first_credential, &second_credential] {
-      let permit = registry
-        .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-        .unwrap();
+    let first_session = registry.issue("2.6.4", Some(1000)).unwrap();
+    let second_session = registry.issue("2.6.4", Some(1001)).unwrap();
+    for session in [&first_session, &second_session] {
+      let permit = registry.begin_handshake(session.session_id()).unwrap();
       registry.commit_attach(&permit, control()).unwrap();
     }
 
@@ -876,29 +849,29 @@ mod tests {
       context: gphip::ReportContext::Preview,
     })
     .unwrap();
-    let first_id = upload(&registry, first_credential.session_id(), &valid);
+    let first_id = upload(&registry, first_session.session_id(), &valid);
     let pinned = registry
-      .edited_hip_report(first_credential.session_id(), first_id)
+      .edited_hip_report(first_session.session_id(), first_id)
       .unwrap();
     assert!(matches!(
-      registry.edited_hip_report(second_credential.session_id(), first_id),
+      registry.edited_hip_report(second_session.session_id(), first_id),
       Err(SessionError::Unauthorized)
     ));
-    let second_id = upload(&registry, first_credential.session_id(), &valid);
+    let second_id = upload(&registry, first_session.session_id(), &valid);
     assert!(matches!(
-      registry.edited_hip_report(first_credential.session_id(), first_id),
+      registry.edited_hip_report(first_session.session_id(), first_id),
       Err(SessionError::Unauthorized)
     ));
     assert_eq!(
       &*registry
-        .edited_hip_report(first_credential.session_id(), second_id)
+        .edited_hip_report(first_session.session_id(), second_id)
         .unwrap(),
       valid
     );
     assert_eq!(&*pinned, valid);
-    registry.revoke(first_credential.session_id());
+    registry.revoke(first_session.session_id());
     assert!(matches!(
-      registry.edited_hip_report(first_credential.session_id(), second_id),
+      registry.edited_hip_report(first_session.session_id(), second_id),
       Err(SessionError::Unauthorized)
     ));
   }
@@ -906,51 +879,43 @@ mod tests {
   #[test]
   fn submitted_report_changes_only_after_success_callback_and_is_session_bound() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("2.6.4", Some(1000)).unwrap();
-    let permit = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let session = registry.issue("2.6.4", Some(1000)).unwrap();
+    let permit = registry.begin_handshake(session.session_id()).unwrap();
     registry.commit_attach(&permit, control()).unwrap();
     assert!(
       registry
-        .last_successful_hip_report(credential.session_id())
+        .last_successful_hip_report(session.session_id())
         .unwrap()
         .is_none()
     );
     registry
-      .store_successful_hip_report(credential.session_id(), "first")
+      .store_successful_hip_report(session.session_id(), "first")
       .unwrap();
     assert_eq!(
       registry
-        .last_successful_hip_report(credential.session_id())
+        .last_successful_hip_report(session.session_id())
         .unwrap()
         .as_deref(),
       Some("first")
     );
     let preview_id = registry
-      .store_hip_preview(credential.session_id(), "é".repeat(8193))
+      .store_hip_preview(session.session_id(), "é".repeat(8193))
       .unwrap();
-    let (first_chunk, complete) = registry
-      .hip_preview_chunk(credential.session_id(), preview_id, 0)
-      .unwrap();
+    let (first_chunk, complete) = registry.hip_preview_chunk(session.session_id(), preview_id, 0).unwrap();
     assert!(!complete);
     assert!(first_chunk.len() <= HIP_PREVIEW_CHUNK_BYTES);
-    assert!(
-      registry
-        .hip_preview_chunk(credential.session_id(), preview_id, 1)
-        .is_err()
-    );
+    assert!(registry.hip_preview_chunk(session.session_id(), preview_id, 1).is_err());
     assert_eq!(
       registry
-        .last_successful_hip_report(credential.session_id())
+        .last_successful_hip_report(session.session_id())
         .unwrap()
         .as_deref(),
       Some("first")
     );
-    registry.clear_successful_hip_report(credential.session_id());
+    registry.clear_successful_hip_report(session.session_id());
     assert!(
       registry
-        .last_successful_hip_report(credential.session_id())
+        .last_successful_hip_report(session.session_id())
         .unwrap()
         .is_none()
     );
@@ -959,18 +924,14 @@ mod tests {
   #[test]
   fn reconnect_uses_generation_compare_and_swap() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("2.6.4", None).unwrap();
-    let first = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let session = registry.issue("2.6.4", None).unwrap();
+    let first = registry.begin_handshake(session.session_id()).unwrap();
     assert_eq!(registry.prepare_attach(&first).unwrap().generation, 1);
     registry.commit_attach(&first, control()).unwrap();
 
-    let candidate_a = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let candidate_a = registry.begin_handshake(session.session_id()).unwrap();
     assert!(matches!(
-      registry.begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4"),
+      registry.begin_handshake(session.session_id()),
       Err(SessionError::ReconnectSuperseded)
     ));
     assert_eq!(registry.prepare_attach(&candidate_a).unwrap().generation, 2);
@@ -978,37 +939,25 @@ mod tests {
   }
 
   #[test]
-  fn failed_initial_handshake_only_revokes_its_own_reservation() {
+  fn failed_initial_handshake_allows_retry_on_same_lease() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("2.6.4", None).unwrap();
-    let first = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let session = registry.issue("2.6.4", None).unwrap();
+    let first = registry.begin_handshake(session.session_id()).unwrap();
     drop(first);
-    assert!(matches!(
-      registry.begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4"),
-      Err(SessionError::Unauthorized)
-    ));
+    let retry = registry.begin_handshake(session.session_id()).unwrap();
+    registry.commit_attach(&retry, control()).unwrap();
   }
 
   #[test]
   fn failed_reconnect_keeps_active_connection_authoritative() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue("2.6.4", None).unwrap();
-    let first = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let session = registry.issue("2.6.4", None).unwrap();
+    let first = registry.begin_handshake(session.session_id()).unwrap();
     registry.commit_attach(&first, control()).unwrap();
 
-    let reconnect = registry
-      .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-      .unwrap();
+    let reconnect = registry.begin_handshake(session.session_id()).unwrap();
     drop(reconnect);
-    assert!(registry.is_current(credential.session_id(), 1));
-    assert!(
-      registry
-        .begin_handshake(credential.service_instance_id(), credential.session_id(), "2.6.4")
-        .is_ok()
-    );
+    assert!(registry.is_current(session.session_id(), 1));
+    assert!(registry.begin_handshake(session.session_id()).is_ok());
   }
 }

@@ -7,7 +7,11 @@ use tokio::sync::{mpsc, watch};
 
 use crate::updater::GuiUpdater;
 
-pub fn run(updater: GuiUpdater, mut lease: watch::Receiver<bool>, theme: GuiTheme) -> anyhow::Result<()> {
+pub fn run(
+  updater: GuiUpdater,
+  installer: tokio::task::JoinHandle<anyhow::Result<()>>,
+  theme: GuiTheme,
+) -> anyhow::Result<()> {
   gtk::init()?;
   gtk::gdk::set_program_class("gpgui-helper");
   if theme != GuiTheme::System {
@@ -51,20 +55,18 @@ pub fn run(updater: GuiUpdater, mut lease: watch::Receiver<bool>, theme: GuiThem
   row.pack_start(&view.pages, true, true, 0);
   window.add(&row);
 
-  let main_loop = glib::MainLoop::new(None, false);
-  let exit = main_loop.clone();
-  window.connect_destroy(move |_| exit.quit());
-  let exit = main_loop.clone();
-  glib::MainContext::default().spawn_local(async move {
-    tokio::select! {
-      _ = lease.wait_for(|active| !*active) => log::info!("Service credential lease ended"),
-      _ = view.download(Arc::new(updater)) => (),
-    }
-    exit.quit();
+  let (close, mut closed) = mpsc::channel(1);
+  window.connect_destroy(move |_| {
+    let _ = close.try_send(());
   });
   window.show_all();
-  main_loop.run();
-  Ok(())
+  glib::MainContext::default().block_on(async move {
+    tokio::select! {
+      result = installer => result?,
+      _ = closed.recv() => Ok(()),
+      _ = view.download(Arc::new(updater)) => Ok(()),
+    }
+  })
 }
 
 struct DownloadView {

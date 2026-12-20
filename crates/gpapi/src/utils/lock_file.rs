@@ -4,66 +4,60 @@ use common::paths::service_lock_file;
 use thiserror::Error;
 use tokio::fs;
 
+#[cfg(unix)]
 pub struct LockFile {
   path: PathBuf,
-  pid: u32,
+  _file: std::fs::File,
 }
-
 pub fn dev_service_lock_file_path(bootstrap_socket: impl AsRef<Path>) -> PathBuf {
   bootstrap_socket.as_ref().with_file_name("gpservice.lock")
 }
 
+#[cfg(unix)]
 impl LockFile {
-  pub fn new<P: Into<PathBuf>>(path: P, pid: u32) -> Self {
-    Self { path: path.into(), pid }
-  }
-
-  pub fn exists(&self) -> bool {
-    self.path.exists()
-  }
-
-  pub fn lock(&self, content: &str) -> anyhow::Result<()> {
-    let content = format!("{}:{}", self.pid, content);
-    std::fs::write(&self.path, content)?;
-    Ok(())
-  }
-
-  pub fn unlock(&self) -> anyhow::Result<()> {
-    match std::fs::read_to_string(&self.path) {
-      Ok(content) if LockInfo::parse(&content).is_ok_and(|info| info.pid == self.pid) => {
-        std::fs::remove_file(&self.path)?;
-        Ok(())
-      }
-      Ok(_) => Ok(()),
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-      Err(err) => Err(err.into()),
+  pub fn acquire(path: PathBuf, pid: u32) -> anyhow::Result<Self> {
+    use std::{
+      io::{Read, Seek, Write},
+      os::unix::fs::OpenOptionsExt,
+    };
+    let mut file = std::fs::OpenOptions::new()
+      .read(true)
+      .write(true)
+      .create(true)
+      .truncate(false)
+      .custom_flags(nix::libc::O_NOFOLLOW)
+      .open(&path)?;
+    file
+      .try_lock()
+      .map_err(|_| anyhow::anyhow!("Service lock unavailable"))?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    if !text.is_empty() {
+      let old = LockInfo::parse(&text)?;
+      let old = nix::unistd::Pid::from_raw(old.pid.try_into()?);
+      anyhow::ensure!(
+        matches!(nix::sys::signal::kill(old, None), Err(nix::errno::Errno::ESRCH)),
+        "Previous service may still be running"
+      );
     }
-  }
-
-  pub async fn check_health(&self) -> bool {
-    match std::fs::read_to_string(&self.path) {
-      Ok(content) => {
-        let url = format!("http://127.0.0.1:{}/health", content.trim());
-
-        let Ok(client) = crate::utils::request::client_builder().build() else {
-          return false;
-        };
-        match client.get(&url).send().await {
-          Ok(resp) => resp.status().is_success(),
-          Err(_) => false,
-        }
-      }
-      Err(_) => false,
-    }
+    file.rewind()?;
+    file.set_len(0)?;
+    write!(file, "{pid}")?;
+    Ok(Self { path, _file: file })
   }
 }
-
+#[cfg(unix)]
+impl Drop for LockFile {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.path);
+  }
+}
 #[derive(Error, Debug)]
 pub enum LockFileError {
   #[error("Failed to read lock file: {0}")]
   IoError(#[from] std::io::Error),
 
-  #[error("Invalid lock file format: expected 'pid:port'")]
+  #[error("Invalid lock file format: expected PID")]
   InvalidFormat,
 
   #[error("Invalid PID value: {0}")]
@@ -75,7 +69,6 @@ pub enum LockFileError {
 
 pub struct LockInfo {
   pub pid: u32,
-  pub port: u32,
 }
 
 impl LockInfo {
@@ -93,18 +86,13 @@ impl LockInfo {
       .parse()
       .map_err(LockFileError::InvalidPid)?;
 
-    let port = parts
-      .next()
-      .ok_or(LockFileError::InvalidFormat)?
-      .parse()
-      .map_err(LockFileError::InvalidPort)?;
-
-    // Ensure there are no extra parts after pid:port
-    if parts.next().is_some() {
+    if let Some(port) = parts.next() {
+      port.parse::<u16>().map_err(LockFileError::InvalidPort)?;
+    }
+    if parts.next().is_some() || pid == 0 || pid > i32::MAX as u32 {
       return Err(LockFileError::InvalidFormat);
     }
-
-    Ok(Self { pid, port })
+    Ok(Self { pid })
   }
 }
 
@@ -124,7 +112,7 @@ mod tests {
   fn test_parse_valid_input() {
     let info = LockInfo::parse("1234:8080").unwrap();
     assert_eq!(info.pid, 1234);
-    assert_eq!(info.port, 8080);
+    assert_eq!(LockInfo::parse("1234").unwrap().pid, 1234);
   }
 
   #[test]
@@ -153,41 +141,18 @@ mod tests {
     );
   }
 
+  #[cfg(unix)]
   #[test]
-  fn unlock_removes_lock_owned_by_process() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("gpservice.lock");
-    let lock = LockFile::new(&path, 1234);
-    lock.lock("8080").unwrap();
-
-    lock.unlock().unwrap();
-
-    assert!(!path.exists());
-  }
-
-  #[test]
-  fn unlock_preserves_lock_owned_by_another_process() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("gpservice.lock");
-    let owner = LockFile::new(&path, 1234);
-    let other = LockFile::new(&path, 5678);
-    owner.lock("8080").unwrap();
-
-    other.unlock().unwrap();
-
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "1234:8080");
-  }
-
-  #[test]
-  fn unlock_ignores_missing_or_malformed_lock() {
-    let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("gpservice.lock");
-    let lock = LockFile::new(&path, 1234);
-
-    lock.unlock().unwrap();
-    std::fs::write(&path, "not-a-lock").unwrap();
-    lock.unlock().unwrap();
-
-    assert_eq!(std::fs::read_to_string(path).unwrap(), "not-a-lock");
+  fn exclusive_and_legacy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("service.lock");
+    let pid = std::process::id();
+    let lock = LockFile::acquire(path.clone(), pid).unwrap();
+    assert!(LockFile::acquire(path.clone(), pid).is_err());
+    drop(lock);
+    let legacy = format!("{pid}:1234");
+    std::fs::write(&path, &legacy).unwrap();
+    assert!(LockFile::acquire(path.clone(), pid).is_err());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), legacy);
   }
 }

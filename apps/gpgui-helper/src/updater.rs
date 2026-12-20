@@ -5,24 +5,21 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use futures_util::{SinkExt, StreamExt};
+
 use gpapi::{
   service::{
-    request::{UpdateGuiRequest, WsRequest},
+    request::{ServiceRequest, UpdateGuiRequest},
     transport::{
-      ClientMessage, ClientPrelude, MAX_WS_MESSAGE, NoiseInitiator, NoiseTransport, ServerMessage, ServerPrelude,
-      ServiceResult, SessionCredential,
+      ClientMessage, ServerMessage, ServiceResult,
+      ipc::{self, Control, Incoming, Lease},
     },
   },
-  utils::{checksum::verify_checksum, endpoint::ws_endpoint},
+  utils::checksum::verify_checksum,
 };
 use log::{info, warn};
-use tokio::net::TcpStream;
+
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio_tungstenite::{
-  MaybeTlsStream, WebSocketStream, connect_async_with_config,
-  tungstenite::{Message, protocol::WebSocketConfig},
-};
+
 use uuid::Uuid;
 
 use crate::downloader::{download_file, fetch_checksum};
@@ -64,10 +61,10 @@ struct InstallCommand {
 }
 
 impl Installer {
-  pub fn new(credential: SessionCredential, credential_lease: watch::Receiver<bool>) -> Self {
+  pub fn start(session: Lease, lease: watch::Receiver<bool>) -> (Self, tokio::task::JoinHandle<anyhow::Result<()>>) {
     let (command_tx, command_rx) = mpsc::channel(1);
-    tokio::spawn(run_installer(credential, credential_lease, command_rx));
-    Self { command_tx }
+    let task = tokio::spawn(run_installer(session, lease, command_rx));
+    (Self { command_tx }, task)
   }
 
   async fn install(&self, path: &str, checksum: &str, variant: gpapi::gui::GuiVariant) -> anyhow::Result<()> {
@@ -89,7 +86,7 @@ impl Installer {
   }
 }
 
-type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Socket = ipc::Channel<tokio::net::UnixStream>;
 
 #[derive(Debug)]
 struct TerminalConnectError(String);
@@ -103,25 +100,25 @@ impl Display for TerminalConnectError {
 impl Error for TerminalConnectError {}
 
 async fn run_installer(
-  credential: SessionCredential,
-  mut credential_lease: watch::Receiver<bool>,
+  session: Lease,
+  mut lease: watch::Receiver<bool>,
   mut commands: mpsc::Receiver<InstallCommand>,
-) {
+) -> anyhow::Result<()> {
   let mut pending = None;
 
   loop {
-    if !*credential_lease.borrow() {
-      return;
+    if !*lease.borrow() {
+      return Ok(());
     }
 
     let connection = tokio::select! {
-      changed = credential_lease.changed() => {
-        if changed.is_err() || !*credential_lease.borrow() {
-          return;
+      changed = lease.changed() => {
+        if changed.is_err() || !*lease.borrow() {
+          return Ok(());
         }
         continue;
       }
-      result = tokio::time::timeout(Duration::from_secs(5), connect_installer(&credential)) => {
+      result = tokio::time::timeout(Duration::from_secs(5), connect_installer(&session)) => {
         match result {
           Ok(result) => result,
           Err(_) => Err(anyhow::anyhow!("Authenticated GUI installer handshake timed out")),
@@ -130,32 +127,21 @@ async fn run_installer(
     };
 
     match connection {
-      Ok((mut socket, mut noise)) => {
+      Ok(mut socket) => {
         info!("Authenticated GUI installer connected");
-        match run_installer_connection(
-          &mut socket,
-          &mut noise,
-          &mut credential_lease,
-          &mut commands,
-          &mut pending,
-        )
-        .await
-        {
-          Ok(ConnectionEnd::CredentialLeaseEnded | ConnectionEnd::CommandsClosed) => return,
+        match run_installer_connection(&mut socket, &mut lease, &mut commands, &mut pending).await {
+          Ok(ConnectionEnd::LeaseEnded | ConnectionEnd::CommandsClosed) => return Ok(()),
           Err(err) => warn!("Authenticated GUI installer connection lost: {err}"),
         }
       }
-      Err(err) if err.is::<TerminalConnectError>() => {
-        warn!("Authenticated GUI installer stopped: {err}");
-        return;
-      }
+      Err(err) if err.is::<TerminalConnectError>() => return Err(err),
       Err(err) => warn!("Authenticated GUI installer connection failed: {err}"),
     }
 
     tokio::select! {
-      changed = credential_lease.changed() => {
-        if changed.is_err() || !*credential_lease.borrow() {
-          return;
+      changed = lease.changed() => {
+        if changed.is_err() || !*lease.borrow() {
+          return Ok(());
         }
       }
       _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -164,14 +150,13 @@ async fn run_installer(
 }
 
 enum ConnectionEnd {
-  CredentialLeaseEnded,
+  LeaseEnded,
   CommandsClosed,
 }
 
 async fn run_installer_connection(
   socket: &mut Socket,
-  noise: &mut NoiseTransport,
-  credential_lease: &mut watch::Receiver<bool>,
+  lease: &mut watch::Receiver<bool>,
   commands: &mut mpsc::Receiver<InstallCommand>,
   pending: &mut Option<InstallCommand>,
 ) -> anyhow::Result<ConnectionEnd> {
@@ -179,15 +164,15 @@ async fn run_installer_connection(
     pending.take();
   }
   let mut pending_id = match pending.as_ref() {
-    Some(command) => Some(send_install_command(socket, noise, command).await?),
+    Some(command) => Some(send_install_command(socket, command).await?),
     None => None,
   };
 
   loop {
     tokio::select! {
-      changed = credential_lease.changed() => {
-        if changed.is_err() || !*credential_lease.borrow() {
-          return Ok(ConnectionEnd::CredentialLeaseEnded);
+      changed = lease.changed() => {
+        if changed.is_err() || !*lease.borrow() {
+          return Ok(ConnectionEnd::LeaseEnded);
         }
       }
       command = commands.recv() => {
@@ -200,141 +185,58 @@ async fn run_installer_connection(
           continue;
         }
         *pending = Some(command);
-        pending_id = Some(send_install_command(socket, noise, pending.as_ref().unwrap()).await?);
+        pending_id = Some(send_install_command(socket, pending.as_ref().unwrap()).await?);
       }
-      frame = socket.next() => {
-        match frame.context("Service closed the authenticated GUI installer")?? {
-          Message::Binary(data) => match noise.decrypt::<ServerMessage>(&data)? {
-            ServerMessage::Reply { id, result } => {
-              if pending_id != Some(id) {
-                bail!("Service sent a mismatched GUI installation reply");
-              }
-              let Some(command) = pending.take() else {
-                bail!("Service sent an unexpected GUI installation reply");
-              };
-              pending_id = None;
-              let result = match result {
-                ServiceResult::Accepted => Ok(()),
-                ServiceResult::Rejected(rejection) => Err(anyhow::anyhow!(
-                  "Service rejected GUI installation ({:?}): {}",
-                  rejection.code(),
-                  rejection.message()
-                )),
-                _ => Err(anyhow::anyhow!("Service sent an unexpected GUI installation reply")),
-              };
-              let _ = command.reply.send(result);
-            }
-            ServerMessage::Event { .. } | ServerMessage::Snapshot { .. } | ServerMessage::TunnelStatistics { .. } => {}
-            ServerMessage::Attached { .. } => bail!("Service sent a duplicate attach response"),
-          },
-          Message::Ping(data) => socket.send(Message::Pong(data)).await?,
-          Message::Pong(_) => {}
-          Message::Close(_) => bail!("Service closed the authenticated GUI installer"),
-          _ => bail!("Service sent an unexpected WebSocket frame"),
+      frame = socket.receive::<Incoming<ServerMessage>>() => match frame? {
+        Incoming::Message(ServerMessage::Reply { id, result }) => {
+          if pending_id != Some(id) {
+            bail!("Service sent a mismatched GUI installation reply");
+          }
+          let command = pending.take().context("Service sent an unexpected GUI installation reply")?;
+          pending_id = None;
+          let result = match result {
+            ServiceResult::Accepted => Ok(()),
+            ServiceResult::Rejected(rejection) => Err(anyhow::anyhow!(
+              "Service rejected GUI installation ({:?}): {}", rejection.code(), rejection.message()
+            )),
+            _ => Err(anyhow::anyhow!("Service sent an unexpected GUI installation reply")),
+          };
+          let _ = command.reply.send(result);
         }
+        Incoming::Message(ServerMessage::Attached { .. }) => bail!("Service sent a duplicate attach response"),
+        Incoming::Message(_) | Incoming::Control(Control::Pong) => {}
+        Incoming::Control(Control::Ping) => socket.send(&Control::Pong).await?,
+        Incoming::Control(Control::Close { reason }) => bail!("Installer closed: {reason:?}"),
       }
     }
   }
 }
 
-async fn send_install_command(
-  socket: &mut Socket,
-  noise: &mut NoiseTransport,
-  command: &InstallCommand,
-) -> anyhow::Result<Uuid> {
+async fn send_install_command(socket: &mut Socket, command: &InstallCommand) -> anyhow::Result<Uuid> {
   let id = Uuid::new_v4();
-  send_client_message(
-    socket,
-    noise,
-    &ClientMessage::Request {
+  socket
+    .send(&ClientMessage::Request {
       id,
-      request: WsRequest::UpdateGui(command.request.clone()),
-    },
-  )
-  .await?;
+      request: ServiceRequest::UpdateGui(command.request.clone()),
+    })
+    .await?;
   Ok(id)
 }
 
-async fn connect_installer(credential: &SessionCredential) -> anyhow::Result<(Socket, NoiseTransport)> {
-  let endpoint = ws_endpoint().await?;
-  connect_installer_at(credential, &endpoint).await
-}
-
-async fn connect_installer_at(
-  credential: &SessionCredential,
-  endpoint: &str,
-) -> anyhow::Result<(Socket, NoiseTransport)> {
-  if credential.product_version() != env!("CARGO_PKG_VERSION") {
-    return Err(TerminalConnectError("Service credential version does not match gpgui-helper".to_owned()).into());
+async fn connect_installer(session: &Lease) -> anyhow::Result<Socket> {
+  let version = env!("CARGO_PKG_VERSION");
+  if session.product_version() != version {
+    return Err(TerminalConnectError("Service version mismatch".into()).into());
   }
-  let config = WebSocketConfig::default()
-    .max_message_size(Some(MAX_WS_MESSAGE))
-    .max_frame_size(Some(MAX_WS_MESSAGE));
-  let (mut socket, _) = connect_async_with_config(endpoint, Some(config), false).await?;
-  let prelude = ClientPrelude {
-    product_version: credential.product_version().to_owned(),
-    hip_protocol_version: gpapi::service::transport::HIP_PROTOCOL_VERSION,
-    service_instance_id: credential.service_instance_id(),
-    session_id: credential.session_id(),
-  };
-  socket.send(Message::Binary(prelude.encode()?.into())).await?;
-  let server_prelude = ServerPrelude::decode(&receive_binary(&mut socket).await?)
-    .map_err(|err| TerminalConnectError(format!("Service sent an invalid update-session response: {err}")))?;
-  match server_prelude {
-    ServerPrelude::Ready => {}
-    ServerPrelude::Rejected(reason) => {
-      return Err(TerminalConnectError(format!("Service rejected the update session: {reason:?}")).into());
-    }
+  let mut socket = session.open().await?;
+  if let Err(reason) = socket.attach(version).await? {
+    return Err(TerminalConnectError(format!("Installer handshake rejected: {reason:?}")).into());
   }
-
-  let mut initiator = NoiseInitiator::new(
-    credential.product_version(),
-    credential.service_instance_id(),
-    credential.session_id(),
-    credential.secret(),
-  )?;
-  socket.send(Message::Binary(initiator.write_first()?.into())).await?;
-  let mut noise = initiator.read_response(&receive_binary(&mut socket).await?)?;
-  send_client_message(
-    &mut socket,
-    &mut noise,
-    &ClientMessage::Attach {
-      last_event_revision: None,
-    },
-  )
-  .await?;
-  if !matches!(
-    receive_server_message(&mut socket, &mut noise).await?,
-    ServerMessage::Attached { .. }
-  ) {
-    bail!("Service did not attach the update session");
+  if !matches!(socket.receive::<ServerMessage>().await?, ServerMessage::Attached { .. }) {
+    bail!("Expected installer snapshot")
   }
-
-  Ok((socket, noise))
+  Ok(socket)
 }
-
-async fn send_client_message(
-  socket: &mut Socket,
-  noise: &mut NoiseTransport,
-  message: &ClientMessage,
-) -> anyhow::Result<()> {
-  socket.send(Message::Binary(noise.encrypt(message)?.into())).await?;
-  Ok(())
-}
-
-async fn receive_server_message(socket: &mut Socket, noise: &mut NoiseTransport) -> anyhow::Result<ServerMessage> {
-  Ok(noise.decrypt(&receive_binary(socket).await?)?)
-}
-
-async fn receive_binary(socket: &mut Socket) -> anyhow::Result<Vec<u8>> {
-  match socket.next().await {
-    Some(Ok(Message::Binary(data))) => Ok(data.to_vec()),
-    Some(Ok(_)) => bail!("Service sent an unexpected handshake frame"),
-    Some(Err(err)) => Err(err.into()),
-    None => bail!("Service closed during handshake"),
-  }
-}
-
 pub struct GuiUpdater {
   file_url: String,
   variant: gpapi::gui::GuiVariant,
@@ -384,16 +286,14 @@ impl GuiUpdater {
 
 #[cfg(test)]
 mod tests {
-  use std::sync::Arc;
 
   use gpapi::gui::GuiVariant;
   use gpapi::service::{
-    transport::{ClientPrelude, NoiseResponder},
+    transport::ServerPrelude,
     vpn_env::{HostInfo, VpnEnv},
     vpn_state::VpnState,
   };
   use tokio::net::TcpListener;
-  use tokio_tungstenite::accept_async;
 
   use super::*;
 
@@ -476,28 +376,119 @@ mod tests {
     }
   }
 
+  fn installer_session(version: &str) -> (Lease, tokio::net::UnixStream) {
+    let (client, server) = tokio::net::UnixStream::pair().unwrap();
+    let (session, monitor) = Lease::start(
+      ipc::SessionInfo {
+        session_id: Uuid::new_v4(),
+        service_instance_id: Uuid::new_v4(),
+        product_version: version.into(),
+        device_anchor: None,
+      },
+      client,
+    );
+    tokio::spawn(monitor);
+    (session, server)
+  }
+
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   #[ignore = "requires a GTK display"]
-  async fn download_window_closes_after_successful_install() {
+  async fn download_window_propagates_install_outcome() {
     let (updater, mut commands) = local_update(gpapi::utils::checksum::sha256_hex("archive")).await;
-    let (lease, receiver) = watch::channel(true);
     let install = tokio::spawn(async move {
       let command = commands.recv().await.expect("install request");
       command.reply.send(Ok(())).unwrap();
     });
     let timeout = tokio::spawn(async move {
       tokio::time::sleep(Duration::from_secs(5)).await;
-      lease.send_replace(false);
+      anyhow::bail!("window stayed open after installation");
     });
-    crate::app::run(updater, receiver, gpapi::gui::GuiTheme::System).unwrap();
-    assert!(!timeout.is_finished(), "window stayed open after installation");
-    timeout.abort();
+    crate::app::run(updater, timeout, gpapi::gui::GuiTheme::System).unwrap();
     install.await.unwrap();
+
+    let (mut updater, _commands) = local_update(gpapi::utils::checksum::sha256_hex("archive")).await;
+    let (session, _server) = installer_session("incompatible");
+    let (_lease, receiver) = watch::channel(true);
+    let (installer, task) = Installer::start(session, receiver);
+    updater.installer = installer;
+    let error = crate::app::run(updater, task, gpapi::gui::GuiTheme::System).unwrap_err();
+    assert!(error.to_string().contains("Service version mismatch"));
+  }
+
+  #[tokio::test]
+  async fn rejected_handshake_is_a_terminal_installer_error() {
+    let (session, mut server) = installer_session(env!("CARGO_PKG_VERSION"));
+    let (_lease, receiver) = watch::channel(true);
+    let (_installer, task) = Installer::start(session, receiver);
+    let mut socket = ipc::unix::accept(&mut server).await.unwrap().unwrap();
+    let hello = socket.receive::<ipc::Hello>().await.unwrap();
+    let rejection = gpapi::service::transport::HandshakeRejection::HipProtocolMismatch {
+      client: hello.hip_protocol_version,
+      service: hello.hip_protocol_version + 1,
+    };
+    socket.send(&ServerPrelude::Rejected(rejection)).await.unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(2), task)
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap_err();
+    assert!(error.to_string().contains("HipProtocolMismatch"));
   }
 
   #[tokio::test]
   async fn pending_install_reconnects_with_a_fresh_handshake() {
-    let credential = Arc::new(SessionCredential::generate(Uuid::new_v4(), env!("CARGO_PKG_VERSION")).unwrap());
+    let (session, mut server) = installer_session(env!("CARGO_PKG_VERSION"));
+    let service = tokio::spawn(async move {
+      let mut previous = None;
+      for reply in [false, true] {
+        let mut socket = ipc::unix::accept(&mut server).await.unwrap().unwrap();
+        socket
+          .receive::<ipc::Hello>()
+          .await
+          .unwrap()
+          .check(env!("CARGO_PKG_VERSION"))
+          .unwrap();
+        socket.send(&ServerPrelude::Ready).await.unwrap();
+        assert!(matches!(
+          socket.receive::<ClientMessage>().await.unwrap(),
+          ClientMessage::Attach { .. }
+        ));
+        let attached = ServerMessage::Attached {
+          connection_id: Uuid::new_v4(),
+          current_revision: 0,
+          snapshot: VpnEnv {
+            vpn_state: VpnState::Disconnected,
+            tunnel_state: None,
+            vpnc_script: None,
+            auth_executable: String::new(),
+            host_info: HostInfo {
+              host_identity: gpapi::os_profile::desktop::collect_identity(),
+            },
+          },
+        };
+
+        socket.send(&attached).await.unwrap();
+        let ClientMessage::Request {
+          id,
+          request: ServiceRequest::UpdateGui(update),
+        } = socket.receive().await.unwrap()
+        else {
+          panic!("expected install")
+        };
+        assert_eq!(update.path, "/tmp/gpgui-update");
+        assert_ne!(previous, Some(id));
+        previous = Some(id);
+        if reply {
+          socket
+            .send(&ServerMessage::Reply {
+              id,
+              result: ServiceResult::Accepted,
+            })
+            .await
+            .unwrap();
+        }
+      }
+    });
     let (command_tx, mut commands) = mpsc::channel(1);
     let (reply_tx, reply_rx) = oneshot::channel();
     command_tx
@@ -511,137 +502,19 @@ mod tests {
       })
       .await
       .unwrap();
-    let (_lease_tx, mut credential_lease) = watch::channel(true);
+    let (_lease_tx, mut lease) = watch::channel(true);
     let mut pending = None;
 
-    let (first_endpoint, first_service) = spawn_test_service(Arc::clone(&credential), false).await;
-    let (mut socket, mut noise) = connect_installer_at(&credential, &first_endpoint).await.unwrap();
-    assert!(
-      run_installer_connection(
-        &mut socket,
-        &mut noise,
-        &mut credential_lease,
-        &mut commands,
-        &mut pending,
-      )
-      .await
-      .is_err()
-    );
-    first_service.await.unwrap();
-    assert!(pending.is_some());
-
-    let (second_endpoint, second_service) = spawn_test_service(Arc::clone(&credential), true).await;
-    let (mut socket, mut noise) = connect_installer_at(&credential, &second_endpoint).await.unwrap();
-    assert!(
-      run_installer_connection(
-        &mut socket,
-        &mut noise,
-        &mut credential_lease,
-        &mut commands,
-        &mut pending,
-      )
-      .await
-      .is_err()
-    );
-    second_service.await.unwrap();
-    assert!(pending.is_none());
-    assert!(reply_rx.await.unwrap().is_ok());
-  }
-
-  #[tokio::test]
-  async fn credential_version_mismatch_is_terminal() {
-    let credential = SessionCredential::generate(Uuid::new_v4(), "different-version").unwrap();
-    let Err(err) = connect_installer_at(&credential, "ws://127.0.0.1:1/ws").await else {
-      panic!("version mismatch should fail before connecting");
-    };
-    assert!(err.is::<TerminalConnectError>());
-  }
-
-  async fn spawn_test_service(
-    credential: Arc<SessionCredential>,
-    reply: bool,
-  ) -> (String, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("ws://{}/ws", listener.local_addr().unwrap());
-    let service = tokio::spawn(async move {
-      let (stream, _) = listener.accept().await.unwrap();
-      let mut socket = accept_async(stream).await.unwrap();
-      let prelude = match socket.next().await.unwrap().unwrap() {
-        Message::Binary(data) => ClientPrelude::decode(&data).unwrap(),
-        frame => panic!("unexpected prelude frame: {frame:?}"),
-      };
-      assert_eq!(prelude.service_instance_id, credential.service_instance_id());
-      assert_eq!(prelude.session_id, credential.session_id());
-      socket
-        .send(Message::Binary(ServerPrelude::Ready.encode().unwrap().into()))
-        .await
-        .unwrap();
-
-      let mut responder = NoiseResponder::new(
-        credential.product_version(),
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.secret(),
-      )
-      .unwrap();
-      let first = match socket.next().await.unwrap().unwrap() {
-        Message::Binary(data) => data,
-        frame => panic!("unexpected handshake frame: {frame:?}"),
-      };
-      responder.read_first(&first).unwrap();
-      let (response, mut noise) = responder.write_response().unwrap();
-      socket.send(Message::Binary(response.into())).await.unwrap();
-
-      let attach = match socket.next().await.unwrap().unwrap() {
-        Message::Binary(data) => data,
-        frame => panic!("unexpected attach frame: {frame:?}"),
-      };
-      assert!(matches!(
-        noise.decrypt::<ClientMessage>(&attach).unwrap(),
-        ClientMessage::Attach { .. }
-      ));
-      let attached = ServerMessage::Attached {
-        connection_id: Uuid::new_v4(),
-        current_revision: 0,
-        snapshot: VpnEnv {
-          vpn_state: VpnState::Disconnected,
-          tunnel_state: None,
-          vpnc_script: None,
-          auth_executable: String::new(),
-          host_info: HostInfo {
-            host_identity: gpapi::os_profile::desktop::collect_identity(),
-          },
-        },
-      };
-      socket
-        .send(Message::Binary(noise.encrypt(&attached).unwrap().into()))
-        .await
-        .unwrap();
-
-      let request = match socket.next().await.unwrap().unwrap() {
-        Message::Binary(data) => noise.decrypt::<ClientMessage>(&data).unwrap(),
-        frame => panic!("unexpected request frame: {frame:?}"),
-      };
-      let ClientMessage::Request {
-        id,
-        request: WsRequest::UpdateGui(update),
-      } = request
-      else {
-        panic!("unexpected installer request");
-      };
-      assert_eq!(update.path, "/tmp/gpgui-update");
-      if reply {
-        let message = ServerMessage::Reply {
-          id,
-          result: ServiceResult::Accepted,
-        };
-        socket
-          .send(Message::Binary(noise.encrypt(&message).unwrap().into()))
+    for retry in [false, true] {
+      let mut socket = connect_installer(&session).await.unwrap();
+      assert!(
+        run_installer_connection(&mut socket, &mut lease, &mut commands, &mut pending)
           .await
-          .unwrap();
-      }
-      socket.close(None).await.unwrap();
-    });
-    (endpoint, service)
+          .is_err()
+      );
+      assert_eq!(pending.is_none(), retry);
+    }
+    service.await.unwrap();
+    assert!(reply_rx.await.unwrap().is_ok());
   }
 }

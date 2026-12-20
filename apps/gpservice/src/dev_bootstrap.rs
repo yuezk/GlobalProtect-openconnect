@@ -10,66 +10,84 @@ use nix::unistd::{Uid, chown};
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::{credential_lease, session_registry::SessionRegistry};
+use crate::session_server::SessionServerContext;
+#[cfg(test)]
+use gpapi::service::transport::ipc::unix;
 
 pub struct DevBootstrap {
   path: PathBuf,
   allowed_uid: u32,
-  registry: Arc<SessionRegistry>,
+  ctx: Arc<SessionServerContext>,
 }
 
 impl DevBootstrap {
-  pub fn new(path: PathBuf, allowed_uid: u32, registry: Arc<SessionRegistry>) -> Self {
-    Self {
-      path,
-      allowed_uid,
-      registry,
-    }
+  pub fn new(path: PathBuf, allowed_uid: u32, ctx: Arc<SessionServerContext>) -> Self {
+    Self { path, allowed_uid, ctx }
   }
 
-  pub async fn start(self, cancel: CancellationToken) -> anyhow::Result<()> {
-    create_default_parent(&self.path, self.allowed_uid)?;
-    let path = prepare_socket_path(&self.path, self.allowed_uid)?;
+  pub async fn start(self) -> anyhow::Result<()> {
+    let path = self.path;
+    if path.exists() {
+      std::fs::remove_file(&path)?
+    }
     let listener = UnixListener::bind(&path)
       .with_context(|| format!("Failed to bind debug bootstrap socket at {}", path.display()))?;
+    let _guard = ListenerGuard { path: path.clone() };
     chown(&path, Some(Uid::from_raw(self.allowed_uid)), None)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    info!("Debug credential bootstrap listening at {}", path.display());
+    info!("Debug IPC bootstrap listening at {}", path.display());
 
+    let stop = CancellationToken::new();
+    let _cancel = stop.clone().drop_guard();
     loop {
-      tokio::select! {
-        _ = cancel.cancelled() => break,
-        accepted = listener.accept() => {
-          let (stream, _) = accepted?;
-          let peer_uid = match peer_uid(&stream) {
-            Ok(uid) => uid,
-            Err(err) => {
-              warn!("Could not verify debug credential client UID: {err}");
-              continue;
-            }
-          };
-          if peer_uid != self.allowed_uid {
-            warn!("Rejected debug credential client with unexpected UID");
-            continue;
-          }
-          let registry = Arc::clone(&self.registry);
-          tokio::spawn(async move {
-            if let Err(err) = credential_lease::serve(stream, registry, Some(self.allowed_uid)).await {
-              warn!("Debug credential client ended: {err}");
-            }
-          });
+      let (stream, _) = listener.accept().await?;
+      let peer_uid = match peer_uid(&stream) {
+        Ok(uid) => uid,
+        Err(err) => {
+          warn!("Could not verify debug IPC client UID: {err}");
+          continue;
         }
+      };
+      if peer_uid != self.allowed_uid {
+        warn!("Rejected debug IPC client with unexpected UID");
+        continue;
       }
+      let ctx = Arc::clone(&self.ctx);
+      let stop = stop.clone();
+      tokio::spawn(async move {
+        if let Err(err) = serve(stream, ctx, self.allowed_uid, stop).await {
+          warn!("Debug IPC client ended: {err}");
+        }
+      });
     }
-
-    if path.exists() {
-      std::fs::remove_file(&path)?;
-    }
-    Ok(())
   }
 }
 
-fn create_default_parent(path: &Path, allowed_uid: u32) -> anyhow::Result<()> {
+struct ListenerGuard {
+  path: PathBuf,
+}
+impl Drop for ListenerGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_file(&self.path);
+  }
+}
+
+async fn serve(
+  control: UnixStream,
+  ctx: Arc<SessionServerContext>,
+  uid: u32,
+  stop: CancellationToken,
+) -> anyhow::Result<()> {
+  let info = ctx.registry().issue(ctx.product_version(), Some(uid))?;
+  let result = tokio::select! {
+    _ = stop.cancelled() => Ok(()),
+    result = crate::desktop_client::attachments(control, ctx.clone(), info.clone()) => result,
+  };
+  ctx.registry().revoke(info.session_id);
+  result
+}
+
+pub(crate) fn create_default_parent(path: &Path, allowed_uid: u32) -> anyhow::Result<()> {
   let default = default_socket_path(allowed_uid);
   if path != default {
     return Ok(());
@@ -86,7 +104,7 @@ fn default_socket_path(allowed_uid: u32) -> PathBuf {
   PathBuf::from(format!("/var/run/gpservice-dev-{allowed_uid}/dev-bootstrap.sock"))
 }
 
-fn prepare_socket_path(path: &Path, allowed_uid: u32) -> anyhow::Result<PathBuf> {
+pub(crate) fn prepare_socket_path(path: &Path, allowed_uid: u32) -> anyhow::Result<PathBuf> {
   let parent = path
     .parent()
     .context("Debug bootstrap socket has no parent directory")?;
@@ -112,7 +130,6 @@ fn prepare_socket_path(path: &Path, allowed_uid: u32) -> anyhow::Result<PathBuf>
       {
         bail!("Refusing unsafe existing debug bootstrap path");
       }
-      std::fs::remove_file(&path)?;
     }
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
     Err(err) => return Err(err.into()),
@@ -138,8 +155,13 @@ fn peer_uid(stream: &UnixStream) -> anyhow::Result<u32> {
 mod tests {
   use std::os::unix::fs::{PermissionsExt, symlink};
 
-  use gpapi::service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential};
-  use tokio::io::AsyncReadExt;
+  use crate::{request_dispatcher::RequestDispatcher, session_registry::SessionRegistry};
+  use gpapi::service::{
+    request::{ServiceRequest, UpdateLogLevelRequest},
+    transport::{ClientMessage, ServerMessage, ServiceResult},
+    vpn_state::VpnState,
+  };
+  use std::sync::atomic::AtomicBool;
   use uuid::Uuid;
 
   use super::*;
@@ -185,30 +207,82 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn anchor_eof_revokes_issued_credential() {
+  async fn native_lease_preserves_session_on_reattach_and_revokes_on_eof() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let (service, mut client) = UnixStream::pair().unwrap();
-    let task = tokio::spawn(credential_lease::serve(service, Arc::clone(&registry), Some(1234)));
+    let dispatcher = Arc::new(RequestDispatcher::new(
+      crate::vpn_task::LifecycleHandle::for_tests(),
+      Arc::new(AtomicBool::new(false)),
+      Arc::new(gpapi::utils::redact::Redaction::new()),
+      true,
+      false,
+    ));
+    let (_, state) = tokio::sync::watch::channel(VpnState::Disconnected);
+    let ctx = Arc::new(SessionServerContext::new(
+      env!("CARGO_PKG_VERSION"),
+      registry.clone(),
+      dispatcher,
+      &state,
+    ));
+    let (server, mut client) = UnixStream::pair().unwrap();
+    let task = tokio::spawn(serve(server, ctx.clone(), 1234, CancellationToken::new()));
+    let info = unix::read_info(&mut client).await.unwrap();
 
-    let mut header = [0_u8; 2];
-    client.read_exact(&mut header).await.unwrap();
-    let payload_len = u16::from_be_bytes(header) as usize;
-    assert!(payload_len + 2 <= MAX_CREDENTIAL_FRAME);
-    let mut frame = vec![0_u8; payload_len + 2];
-    frame[..2].copy_from_slice(&header);
-    client.read_exact(&mut frame[2..]).await.unwrap();
-    let credential = SessionCredential::decode_frame(&frame).unwrap();
+    use gpapi::service::transport::{HIP_PROTOCOL_VERSION, HandshakeRejection, ServerPrelude, ipc::Hello};
+    let mut mismatch = unix::connect(&mut client).await.unwrap();
+    assert!(matches!(
+      mismatch.attach("invalid").await.unwrap(),
+      Err(HandshakeRejection::VersionMismatch { .. })
+    ));
+    let mut mismatch = unix::connect(&mut client).await.unwrap();
+    mismatch
+      .send(&Hello {
+        product_version: info.product_version.clone(),
+        hip_protocol_version: HIP_PROTOCOL_VERSION + 1,
+      })
+      .await
+      .unwrap();
+    assert!(matches!(
+      mismatch.receive::<ServerPrelude>().await.unwrap(),
+      ServerPrelude::Rejected(HandshakeRejection::HipProtocolMismatch { .. })
+    ));
+    let mut first = unix::connect(&mut client).await.unwrap();
+    first.attach(&info.product_version).await.unwrap().unwrap();
+    let ServerMessage::Attached { connection_id, .. } = first.receive().await.unwrap() else {
+      panic!()
+    };
+    let id = Uuid::new_v4();
+    first
+      .send(&ClientMessage::Request {
+        id,
+        request: ServiceRequest::UpdateLogLevel(UpdateLogLevelRequest("info".into())),
+      })
+      .await
+      .unwrap();
+    assert!(
+      matches!(first.receive::<ServerMessage>().await.unwrap(), ServerMessage::Reply { id: reply, result: ServiceResult::Accepted } if reply == id)
+    );
+    ctx
+      .send_event(gpapi::service::event::ProtocolEvent::TunnelState(None))
+      .await;
+    let ServerMessage::Event { revision, .. } = first.receive().await.unwrap() else {
+      panic!()
+    };
+    drop(first);
+    let mut second = unix::connect(&mut client).await.unwrap();
+    second.attach(&info.product_version).await.unwrap().unwrap();
+    let ServerMessage::Attached {
+      connection_id: next,
+      current_revision,
+      ..
+    } = second.receive().await.unwrap()
+    else {
+      panic!()
+    };
+    assert_ne!(connection_id, next);
+    assert_eq!(revision, current_revision);
     drop(client);
     task.await.unwrap().unwrap();
-
-    assert!(matches!(
-      registry.begin_handshake(
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.product_version()
-      ),
-      Err(crate::session_registry::SessionError::Unauthorized)
-    ));
+    assert!(!registry.has_session(info.session_id));
   }
 
   #[tokio::test]

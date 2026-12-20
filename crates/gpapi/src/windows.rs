@@ -6,7 +6,9 @@ use std::{
   ptr,
 };
 mod pipes;
-pub use pipes::{PacketPipe, connect_service_admission, connect_service_worker, create_service_admission_pipe};
+pub use pipes::{
+  PacketPipe, connect_desktop_pipe, connect_service_admission, connect_service_worker, create_service_admission_pipe,
+};
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use windows_sys::Win32::{
   Foundation::{CloseHandle, LocalFree},
@@ -74,9 +76,49 @@ pub(crate) fn token_u32(token: BorrowedHandle<'_>, field: i32) -> io::Result<u32
   Ok(value)
 }
 
-/// An authenticated pipe client's primary token, retained for its user-session worker.
-/// Windows user identity is a SID and token; it is never represented as a Unix UID.
+/// Retain the admission process so a recycled PID cannot authorize a new attachment.
+pub struct AdmittedProcess {
+  process: OwnedHandle,
+  pid: u32,
+}
+fn client_pid(pipe: &NamedPipeServer) -> io::Result<u32> {
+  let mut pid = 0;
+  if unsafe { windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut pid) } == 0 {
+    return Err(io::Error::last_os_error());
+  }
+  Ok(pid)
+}
+impl AdmittedProcess {
+  pub fn capture(pipe: &NamedPipeServer) -> io::Result<Self> {
+    use windows_sys::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    let pid = client_pid(pipe)?;
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+      return Err(io::Error::last_os_error());
+    }
+    Ok(Self {
+      process: unsafe { OwnedHandle::from_raw_handle(process) },
+      pid,
+    })
+  }
+  pub fn verify(&self, pipe: &NamedPipeServer, owner: &PipeClientIdentity) -> io::Result<()> {
+    use windows_sys::Win32::{Foundation::WAIT_TIMEOUT, System::Threading::WaitForSingleObject};
+    let peer = PipeClientIdentity::from_pipe(pipe)?;
+    if client_pid(pipe)? != self.pid
+      || unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) } != WAIT_TIMEOUT
+      || peer.sid != owner.sid
+      || peer.logon != owner.logon
+    {
+      return Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "Desktop pipe owner changed",
+      ));
+    }
+    Ok(())
+  }
+}
 pub struct PipeClientIdentity {
+  logon: (i32, u32),
   sid: String,
   token: OwnedHandle,
 }
@@ -123,6 +165,19 @@ impl PipeClientIdentity {
       }
       let token = OwnedHandle::from_raw_handle(token);
       let sid = token_user_sid(token.as_raw_handle())?;
+      use windows_sys::Win32::Security::{TOKEN_STATISTICS, TokenStatistics};
+      let mut stats = TOKEN_STATISTICS::default();
+      let mut size = 0;
+      if GetTokenInformation(
+        token.as_raw_handle(),
+        TokenStatistics,
+        (&mut stats as *mut TOKEN_STATISTICS).cast(),
+        std::mem::size_of::<TOKEN_STATISTICS>() as u32,
+        &mut size,
+      ) == 0
+      {
+        return Err(io::Error::last_os_error());
+      }
       let mut primary = ptr::null_mut();
       if DuplicateTokenEx(
         token.as_raw_handle(),
@@ -137,6 +192,7 @@ impl PipeClientIdentity {
       }
       Ok(Self {
         sid,
+        logon: (stats.AuthenticationId.HighPart, stats.AuthenticationId.LowPart),
         token: OwnedHandle::from_raw_handle(primary),
       })
     }

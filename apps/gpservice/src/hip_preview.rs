@@ -17,7 +17,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{session_registry::SessionRegistry, ws_connection::ConnectionControl};
+use crate::{attachment::ConnectionControl, session_registry::SessionRegistry};
 
 const PREVIEW_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_ACTIVE_PREVIEWS: usize = 4;
@@ -96,7 +96,7 @@ impl HipPreviews {
         }
       };
       // A bounded connection queue must not prevent preview teardown.
-      let _ = connection.send(crate::ws_connection::ConnectionCommand::Reply { id: request_id, result });
+      let _ = connection.send(crate::attachment::ConnectionCommand::Reply { id: request_id, result });
     });
     tasks.insert(
       session_id,

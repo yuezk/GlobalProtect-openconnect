@@ -2,13 +2,11 @@
 mod admission;
 mod logging;
 use crate::{
-  request_dispatcher::RequestDispatcher, session_registry::SessionRegistry, vpn_task::VpnTask, ws_server::WsServer,
+  request_dispatcher::RequestDispatcher, session_registry::SessionRegistry, session_server::SessionServer,
+  vpn_task::VpnTask,
 };
 use anyhow::{Context, ensure};
-use gpapi::{
-  service::vpn_state::VpnState,
-  utils::{lock_file::LockFile, redact::Redaction},
-};
+use gpapi::{service::vpn_state::VpnState, utils::redact::Redaction};
 use std::{
   ffi::OsString,
   io::Write,
@@ -118,9 +116,8 @@ fn initialize_logger() -> anyhow::Result<Arc<Redaction>> {
   Ok(redaction)
 }
 async fn run(handle: &ServiceStatusHandle, stop: CancellationToken, redaction: Arc<Redaction>) -> anyhow::Result<()> {
-  let lock = Arc::new(LockFile::new(common::paths::service_lock_file(), std::process::id()));
   let registry = Arc::new(SessionRegistry::new(uuid::Uuid::new_v4()));
-  let admission = admission::Admission::new(registry.clone())?;
+
   let (state, observed) = watch::channel(VpnState::Disconnected);
   let (mut vpn, lifecycle) = VpnTask::new(state, true, registry.clone());
   let dispatcher = Arc::new(RequestDispatcher::new(
@@ -130,16 +127,15 @@ async fn run(handle: &ServiceStatusHandle, stop: CancellationToken, redaction: A
     false,
     true,
   ));
-  let websocket = WsServer::new(env!("CARGO_PKG_VERSION"), registry, dispatcher, observed, lock.clone());
-  let service_cancel = websocket.cancel_token();
+  let protocol = SessionServer::new(env!("CARGO_PKG_VERSION"), registry, dispatcher, observed);
+  let admission = admission::Admission::new(protocol.context())?;
+  let service_cancel = protocol.cancel_token();
   let vpn_cancel = vpn.cancel_token();
   let (shutdown_tx, mut shutdown_rx) = mpsc::channel(4);
-  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
   let vpn_stop = service_cancel.clone();
   let vpn_handle = tokio::spawn(async move { vpn.start(vpn_stop).await });
-  let websocket_shutdown = shutdown_tx.clone();
-  let websocket_handle = tokio::spawn(async move { websocket.start(websocket_shutdown, ready_tx).await });
-  ready_rx.await.context("Desktop protocol listener failed to start")?;
+  let protocol_shutdown = shutdown_tx.clone();
+  let protocol_handle = tokio::spawn(async move { protocol.start(protocol_shutdown).await });
   let lease_cancel = service_cancel.clone();
   let admission_handle = tokio::spawn(async move {
     if let Err(error) = admission.run(lease_cancel).await {
@@ -152,8 +148,8 @@ async fn run(handle: &ServiceStatusHandle, stop: CancellationToken, redaction: A
   let _ = status(handle, ServiceState::StopPending, false);
   vpn_cancel.cancel();
   service_cancel.cancel();
-  let _ = tokio::join!(vpn_handle, websocket_handle, admission_handle);
-  lock.unlock()?;
+  let _ = tokio::join!(vpn_handle, protocol_handle, admission_handle);
+
   log::info!("gpservice stopped");
   Ok(())
 }

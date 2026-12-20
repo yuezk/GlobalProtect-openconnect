@@ -1,6 +1,9 @@
 use std::{
   io::{self, Read, Write},
-  os::unix::process::CommandExt,
+  os::{
+    fd::OwnedFd,
+    unix::{net::UnixStream, process::CommandExt},
+  },
   process::{Child, Command, Output, Stdio},
   thread,
   time::{Duration, Instant},
@@ -15,9 +18,9 @@ use nix::{
 use crate::collection::CollectionControl;
 
 /// What the child reads on stdin.
-pub(crate) enum ChildInput<'a> {
+pub(crate) enum ChildInput {
   Null,
-  Frame(&'a [u8]),
+  Channel(UnixStream),
   /// The caller's own stdin, for a child that prompts the user.
   Terminal,
 }
@@ -34,7 +37,6 @@ pub(crate) fn run_controlled(
 #[derive(Debug)]
 pub(crate) struct ObservedOutput {
   pub output: Output,
-  pub input_error: Option<io::Error>,
 }
 
 pub(crate) fn run_observed(
@@ -43,7 +45,7 @@ pub(crate) fn run_observed(
   output_limit: Option<usize>,
   observer: &mut dyn FnMut(&[u8]),
   stderr_sink: &mut dyn Write,
-  stdin: ChildInput<'_>,
+  stdin: ChildInput,
 ) -> io::Result<ObservedOutput> {
   run(command, control, output_limit, Some((observer, stderr_sink)), stdin)
 }
@@ -63,7 +65,7 @@ fn run(
   control: &dyn CollectionControl,
   output_limit: Option<usize>,
   mut observation: Option<(&mut dyn FnMut(&[u8]), &mut dyn Write)>,
-  stdin: ChildInput<'_>,
+  stdin: ChildInput,
 ) -> io::Result<ObservedOutput> {
   control.check()?;
   command.stdout(if output_limit.is_some() {
@@ -76,12 +78,11 @@ fn run(
   if own_group {
     command.process_group(0);
   }
-  let (stdio, stdin_frame) = match stdin {
-    ChildInput::Null => (Stdio::null(), None),
-    ChildInput::Frame(frame) => (Stdio::piped(), Some(frame)),
-    ChildInput::Terminal => (Stdio::inherit(), None),
+  match stdin {
+    ChildInput::Channel(channel) => command.stdin(Stdio::from(OwnedFd::from(channel))),
+    ChildInput::Terminal => command.stdin(Stdio::inherit()),
+    ChildInput::Null => command.stdin(Stdio::null()),
   };
-  command.stdin(stdio);
   if observation.is_some() {
     command.stderr(Stdio::piped());
   }
@@ -90,6 +91,7 @@ fn run(
     own_group,
     stopped: false,
   };
+  drop(command);
   let mut stdout = child.process.stdout.take();
   if let Some(pipe) = &stdout {
     nonblocking(pipe)?;
@@ -102,12 +104,6 @@ fn run(
   if let Some(pipe) = &stderr {
     nonblocking(pipe)?;
   }
-  let mut input = child.process.stdin.take();
-  if let Some(pipe) = &input {
-    nonblocking(pipe)?;
-  }
-  let mut input_offset = 0;
-  let mut input_error = None;
   let mut output = Vec::new();
   let mut buffer = [0u8; 8192];
   let mut stdout_eof = stdout.is_none();
@@ -117,20 +113,6 @@ fn run(
   loop {
     control.check()?;
     let mut progressed = false;
-    if let (Some(frame), Some(pipe)) = (stdin_frame, &mut input) {
-      if input_offset < frame.len() && input_error.is_none() {
-        match pipe.write(&frame[input_offset..]) {
-          Ok(0) => input_error = Some(io::Error::new(io::ErrorKind::WriteZero, "Credential input pipe closed")),
-          Ok(length) => {
-            input_offset += length;
-            progressed = true;
-          }
-          Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
-          Err(error) => input_error = Some(error),
-        }
-      }
-    }
-
     if !stdout_eof {
       match stdout.as_mut().unwrap().read(&mut buffer) {
         Ok(0) => stdout_eof = true,
@@ -170,19 +152,12 @@ fn run(
     }
     if let Some(status) = status {
       if (stdout_eof && stderr_eof) || exited_at.unwrap().elapsed() >= Duration::from_millis(250) {
-        if stdin_frame.is_some_and(|frame| input_offset < frame.len()) && input_error.is_none() {
-          input_error = Some(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "Child exited before receiving its credential",
-          ));
-        }
         return Ok(ObservedOutput {
           output: Output {
             status,
             stdout: output,
             stderr: Vec::new(),
           },
-          input_error,
         });
       }
     }
@@ -263,48 +238,6 @@ mod tests {
       &mut |_| {},
       &mut io::sink(),
       ChildInput::Null,
-    )
-    .unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-    assert!(start.elapsed() < Duration::from_secs(2));
-  }
-
-  #[test]
-  fn retains_broken_input_pipe_for_failed_child_without_a_diagnostic() {
-    let mut command = Command::new("sh");
-    command.args(["-c", "exec 0<&-; exit 2"]);
-    let observed = run_observed(
-      command,
-      &|| Ok(()),
-      None,
-      &mut |_| {},
-      &mut io::sink(),
-      ChildInput::Frame(&vec![0; 128 * 1024]),
-    )
-    .unwrap();
-    assert_eq!(observed.output.status.code(), Some(2));
-    assert!(observed.input_error.is_some());
-  }
-
-  #[test]
-  fn cancellation_interrupts_a_blocked_credential_write() {
-    let mut command = Command::new("sh");
-    command.args(["-c", "sleep 30"]);
-    let start = Instant::now();
-    let control = || {
-      if start.elapsed() > Duration::from_millis(100) {
-        Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
-      } else {
-        Ok(())
-      }
-    };
-    let error = run_observed(
-      command,
-      &control,
-      None,
-      &mut |_| {},
-      &mut io::sink(),
-      ChildInput::Frame(&vec![0; 128 * 1024]),
     )
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Interrupted);

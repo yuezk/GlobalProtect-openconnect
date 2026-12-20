@@ -420,7 +420,7 @@ impl std::io::Write for AuthStderr {
 }
 
 /// `gpauth --browser manual` reads the pasted `globalprotectcallback:` data from the user's terminal.
-fn auth_stdin(browser: Option<&str>) -> ChildInput<'static> {
+fn auth_stdin(browser: Option<&str>) -> ChildInput {
   match browser {
     Some(browser) if browser.eq_ignore_ascii_case("manual") || browser.eq_ignore_ascii_case("remote") => {
       ChildInput::Terminal

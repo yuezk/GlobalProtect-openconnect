@@ -422,7 +422,7 @@ pub struct UpdateLogLevelRequest(pub String);
 
 /// Requests that can be sent to the service
 #[derive(Debug, Deserialize, Serialize)]
-pub enum WsRequest {
+pub enum ServiceRequest {
   SetTunnelStatisticsEnabled { enabled: bool },
   SetWindowsPatchInterest { enabled: bool },
   RefreshWindowsPatches { after: Option<u64> },

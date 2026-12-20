@@ -5,23 +5,23 @@ use log::info;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::service::transport::SessionCredential;
+use super::desktop_launcher::ChildChannels;
 
 pub struct GuiHelperLauncher<'a> {
   program: PathBuf,
   envs: Option<&'a HashMap<String, String>>,
-  credential: &'a SessionCredential,
+  channels: &'a ChildChannels,
   gui_version: Option<&'a str>,
   variant: crate::gui::GuiVariant,
   theme: crate::gui::GuiTheme,
 }
 
 impl<'a> GuiHelperLauncher<'a> {
-  pub fn new(credential: &'a SessionCredential) -> Self {
+  pub fn new(channels: &'a ChildChannels) -> Self {
     Self {
       program: binary_paths::gpgui_helper(),
       envs: None,
-      credential,
+      channels,
       gui_version: None,
       variant: crate::gui::GuiVariant::Tauri,
       theme: crate::gui::GuiTheme::System,
@@ -56,7 +56,7 @@ impl<'a> GuiHelperLauncher<'a> {
       cmd.envs(envs);
     }
 
-    cmd.arg("--service-credential-on-stdin");
+    cmd.arg("--service-ipc-on-stdin");
     if self.variant == crate::gui::GuiVariant::Nsh {
       cmd.arg("--gui-variant").arg("nsh");
     }
@@ -77,7 +77,7 @@ impl<'a> GuiHelperLauncher<'a> {
       "gpgui-helper",
       cmd.into_std(),
       self.envs,
-      self.credential,
+      self.channels,
       cancellation,
       None,
     )
@@ -92,14 +92,9 @@ mod tests {
   use crate::process::rendering_recovery::RenderingCrash;
   use std::{fs, os::unix::fs::PermissionsExt};
 
-  fn fixture(dir: &tempfile::TempDir, credential: &SessionCredential, body: &str) -> PathBuf {
+  fn fixture(dir: &tempfile::TempDir, _channels: &ChildChannels, body: &str) -> PathBuf {
     let path = dir.path().join("helper");
-    let length = credential.encode_frame().unwrap().len();
-    fs::write(
-      &path,
-      format!("#!/bin/sh\ndd bs=1 count={length} of=/dev/null 2>/dev/null || exit 1\n{body}\n"),
-    )
-    .unwrap();
+    fs::write(&path, format!("#!/bin/sh\ntest -S /dev/stdin || exit 1\n{body}\n")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
   }
@@ -108,21 +103,21 @@ mod tests {
   async fn forwards_explicit_themes_and_leaves_initial_downloads_on_system() {
     use crate::gui::{GuiTheme, GuiVariant};
     let dir = tempfile::TempDir::new().unwrap();
-    let credential = SessionCredential::generate(uuid::Uuid::new_v4(), "test").unwrap();
+    let channels = crate::process::desktop_launcher::test_channels();
     let captured = dir.path().join("arguments");
     for variant in [GuiVariant::Tauri, GuiVariant::Nsh] {
       for theme in [GuiTheme::System, GuiTheme::Light, GuiTheme::Dark] {
-        let mut launcher = GuiHelperLauncher::new(&credential)
+        let mut launcher = GuiHelperLauncher::new(&channels)
           .variant(variant)
           .gui_version(Some("test"))
           .theme(theme);
         launcher.program = fixture(
           &dir,
-          &credential,
+          &channels,
           &format!("printf '%s\\n' \"$@\" > '{}'", captured.display()),
         );
         launcher.launch(&CancellationToken::new()).await.unwrap();
-        let mut expected = vec!["--service-credential-on-stdin"];
+        let mut expected = vec!["--service-ipc-on-stdin"];
         if variant == GuiVariant::Nsh {
           expected.extend(["--gui-variant", "nsh"]);
         }
@@ -141,15 +136,15 @@ mod tests {
   #[tokio::test]
   async fn propagates_helper_failure_and_preserves_stderr_in_desktop_log() {
     let dir = tempfile::TempDir::new().unwrap();
-    let credential = SessionCredential::generate(uuid::Uuid::new_v4(), "test").unwrap();
-    let path = fixture(&dir, &credential, "printf 'download failed\\n' >&2; exit 23");
+    let channels = crate::process::desktop_launcher::test_channels();
+    let path = fixture(&dir, &channels, "printf 'download failed\\n' >&2; exit 23");
     let log = dir.path().join("desktop.log");
     fs::write(&log, "").unwrap();
     let envs = HashMap::from([("GP_LOG_FILE".into(), log.to_str().unwrap().into())]);
     let launcher = GuiHelperLauncher {
       program: path,
       envs: Some(&envs),
-      credential: &credential,
+      channels: &channels,
       gui_version: None,
       variant: crate::gui::GuiVariant::Tauri,
       theme: crate::gui::GuiTheme::System,
@@ -163,10 +158,10 @@ mod tests {
   #[tokio::test]
   async fn recognizes_helper_rendering_crash_and_respects_explicit_override() {
     let dir = tempfile::TempDir::new().unwrap();
-    let credential = SessionCredential::generate(uuid::Uuid::new_v4(), "test").unwrap();
+    let channels = crate::process::desktop_launcher::test_channels();
     let path = fixture(
       &dir,
-      &credential,
+      &channels,
       "printf '(gpgui-helper:42): Gdk-Message: 12:00:00: Error 71 (Protocol error) dispatching to Wayland display.\\n' >&2; exit 1",
     );
     let mut envs = HashMap::from([("WAYLAND_DISPLAY".into(), "wayland-0".into())]);
@@ -177,7 +172,7 @@ mod tests {
       let launcher = GuiHelperLauncher {
         program: path.clone(),
         envs: Some(&envs),
-        credential: &credential,
+        channels: &channels,
         gui_version: None,
         variant: crate::gui::GuiVariant::Tauri,
         theme: crate::gui::GuiTheme::System,
@@ -192,15 +187,15 @@ mod tests {
   #[tokio::test]
   async fn cancellation_joins_helper_before_returning() {
     let dir = tempfile::TempDir::new().unwrap();
-    let credential = SessionCredential::generate(uuid::Uuid::new_v4(), "test").unwrap();
+    let channels = crate::process::desktop_launcher::test_channels();
     let pid_file = dir.path().join("pid");
     let body = format!("echo $$ > '{}'; exec sleep 30", pid_file.display());
-    let path = fixture(&dir, &credential, &body);
+    let path = fixture(&dir, &channels, &body);
     let envs = HashMap::new();
     let launcher = GuiHelperLauncher {
       program: path,
       envs: Some(&envs),
-      credential: &credential,
+      channels: &channels,
       gui_version: None,
       variant: crate::gui::GuiVariant::Tauri,
       theme: crate::gui::GuiTheme::System,

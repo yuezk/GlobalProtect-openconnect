@@ -14,14 +14,12 @@ log.workspace = true
 clap.workspace = true
 compile-time.workspace = true
 env_logger.workspace = true
-zeroize.workspace = true
 futures-util.workspace = true
 uuid.workspace = true
-tokio-tungstenite = "0.30"
 tempfile.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 gtk = "0.18"
 serde_json.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dev-dependencies]
-axum.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

@@ -19,7 +19,7 @@ test "$#" -eq 4
 test "$1" = --user
 test "$2" = root
 test "$3" = "$GP_TEST_SERVICE_BINARY"
-test "$4" = --desktop-credentials
+test "$4" = --desktop-ipc
 if ! grep -Eq '^NoNewPrivs:[[:space:]]+0$' /proc/self/status; then
   echo "Authorization was attempted inside a sandbox" >&2
   exit 1

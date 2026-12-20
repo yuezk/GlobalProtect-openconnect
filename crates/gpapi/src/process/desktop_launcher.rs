@@ -12,18 +12,17 @@ use anyhow::{Context, ensure};
 use common::binary_paths;
 use log::warn;
 use tokio::{
-  io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+  io::{AsyncReadExt, AsyncWriteExt},
   process::Command,
 };
 use tokio_util::sync::CancellationToken;
-use zeroize::Zeroizing;
 
 use super::{
   CommandExt,
   gui_launcher::{GuiLaunchMode, GuiLauncher},
 };
 use crate::gui::DesktopActivation;
-use crate::service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential};
+pub type ChildChannels = tokio::sync::Mutex<tokio::net::UnixStream>;
 
 /// Owns the desktop GUI and its privileged service without leaving the desktop session.
 pub struct DesktopLauncher<'a> {
@@ -37,40 +36,49 @@ pub struct DesktopLauncher<'a> {
 impl<'a> DesktopLauncher<'a> {
   /// Plain launches raise the existing window. Explicit selections require a cold launch.
   pub async fn activate_or_reject_existing(&self) -> anyhow::Result<bool> {
-    let Ok(endpoint) = crate::utils::endpoint::http_endpoint().await else {
-      return Ok(false);
+    let path = common::paths::service_lock_file().with_extension("sock");
+    let mut stream = match tokio::net::UnixStream::connect(path).await {
+      Ok(stream) => stream,
+      Err(err)
+        if matches!(
+          err.kind(),
+          std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+        ) =>
+      {
+        return Ok(false);
+      }
+      Err(err) => return Err(err.into()),
     };
-    self.activate_or_reject_at(&endpoint).await
-  }
-
-  async fn activate_or_reject_at(&self, endpoint: &str) -> anyhow::Result<bool> {
-    let client = crate::utils::request::client_builder().no_proxy().build()?;
+    ensure!(stream.peer_cred()?.uid() == 0, "Unexpected activation server owner");
     #[cfg(target_os = "linux")]
-    if self.interface.is_some() {
-      let response = client.get(format!("{endpoint}/health")).send().await;
-      ensure!(
-        !response.is_ok_and(|r| r.status().is_success()),
-        "GP Connect is already running. Quit GP Connect and run this command again."
-      );
-      return Ok(false);
-    }
-    if self.mode != GuiLaunchMode::Manual {
-      // A late login entry must not raise a session restored to the tray.
-      return Ok(
-        client
-          .get(format!("{endpoint}/health"))
-          .send()
-          .await
-          .is_ok_and(|r| r.status().is_success()),
-      );
-    }
-    let mut request = client.post(format!("{endpoint}/active-gui"));
-    if let Some(activation) = DesktopActivation::from_environment() {
-      request = request.json(&activation);
-    }
-    Ok(request.send().await.is_ok_and(|r| r.status().is_success()))
+    let explicit = self.interface.is_some();
+    #[cfg(not(target_os = "linux"))]
+    let explicit = false;
+    self.activate(&mut stream, explicit).await
   }
-
+  async fn activate(&self, stream: &mut tokio::net::UnixStream, explicit: bool) -> anyhow::Result<bool> {
+    let raise = self.mode == GuiLaunchMode::Manual && !explicit;
+    let activation = if raise {
+      DesktopActivation::from_environment()
+    } else {
+      None
+    };
+    let data = serde_json::to_vec(&activation)?;
+    ensure!(data.len() <= 4096, "Desktop activation too large");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+      stream.write_u8(u8::from(raise)).await?;
+      stream.write_u16(data.len() as u16).await?;
+      stream.write_all(&data).await?;
+      ensure!(stream.read_u8().await? == 1, "Activation failed");
+      anyhow::Ok(())
+    })
+    .await??;
+    ensure!(
+      !explicit,
+      "GP Connect is already running. Quit GP Connect and run this command again."
+    );
+    Ok(true)
+  }
   #[cfg(target_os = "linux")]
   pub fn interface(mut self, interface: Option<crate::gui::GuiVariant>) -> Self {
     self.interface = interface;
@@ -102,21 +110,20 @@ impl<'a> DesktopLauncher<'a> {
       uzers::get_effective_uid() != 0,
       "The desktop launcher must not run as root"
     );
+    let (supervisor, service_socket) = std::os::unix::net::UnixStream::pair()?;
+    supervisor.set_nonblocking(true)?;
+    let (mut output, mut input) = tokio::net::UnixStream::from_std(supervisor)?.into_split();
     let mut command = Command::new_pkexec(binary_paths::gpservice());
     command
-      .arg("--desktop-credentials")
-      .stdin(Stdio::piped())
-      .stdout(Stdio::piped());
+      .arg("--desktop-ipc")
+      .stdin(Stdio::from(std::os::fd::OwnedFd::from(service_socket)))
+      .stdout(Stdio::null());
     if let Some(path) = &self.log_file {
       command.stderr(Stdio::from(create_log_file(Path::new(path))?));
     }
     let mut service = command.spawn().context("Failed to start the privileged service")?;
-    let mut input = service.stdin.take().context("Service input pipe is unavailable")?;
-    let mut output = service
-      .stdout
-      .take()
-      .context("Service credential pipe is unavailable")?;
-    let mut received_credential = false;
+    drop(command);
+    let mut received_channels = false;
     let mut cancelled = false;
     let cancellation = CancellationToken::new();
     let mut recovery = RecoveryState::default();
@@ -129,24 +136,21 @@ impl<'a> DesktopLauncher<'a> {
         let mut explicit_interface = self.interface;
         let mut expecting_renewal = false;
         loop {
-          let credential = tokio::select! {
+          let channels = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(()),
-            result = read_credential(&mut output) => result?,
+            result = read_channels(&mut output,self.version) => result?,
           };
-          let Some(credential) = credential else {
+          let Some(channels) = channels else {
             ensure!(
               !expecting_renewal,
-              "Service closed before issuing the recovery credential"
+              "Service closed before issuing the recovery channels"
             );
             return Ok(());
           };
           expecting_renewal = false;
-          received_credential = true;
-          ensure!(
-            credential.product_version() == self.version,
-            "Service product version mismatch"
-          );
+          received_channels = true;
+
           let mut envs: HashMap<String, String> = std::env::vars().collect();
           #[cfg(target_os = "linux")]
           envs.insert(
@@ -176,7 +180,7 @@ impl<'a> DesktopLauncher<'a> {
               };
               #[cfg(not(target_os = "linux"))]
               let variant = crate::gui::GuiVariant::Tauri;
-              let launcher = GuiLauncher::new(self.version, Arc::new(credential), variant)
+              let launcher = GuiLauncher::new(self.version, Arc::new(channels), variant)
                 .envs(envs)
                 .mode(mode);
               let program = launcher.resolve_program(&cancellation).await?;
@@ -210,8 +214,8 @@ impl<'a> DesktopLauncher<'a> {
                 std::future::pending::<std::io::Result<usize>>().await
               } => {
                 cancellation.cancel(); let _ = attempt.await;
-                ensure!(result? == 0, "Unexpected service credential data while the GUI is running");
-                anyhow::bail!("The privileged service closed its credential channel");
+                ensure!(result? == 0, "Unexpected service channels data while the GUI is running");
+                anyhow::bail!("The privileged service closed its control channel");
               }
             }
           };
@@ -249,9 +253,9 @@ impl<'a> DesktopLauncher<'a> {
       result
     };
     let result = recovery.finish(result);
-    // EOF lets the service revoke the credential and disconnect the VPN gracefully.
+    // EOF lets the service revoke the channels and disconnect the VPN gracefully.
     drop(input);
-    if cancelled && !received_credential {
+    if cancelled && !received_channels {
       // pkexec is still user-owned during authorization. After elevation, EOF owns shutdown.
       if let Err(error) = service.start_kill()
         && error.kind() != std::io::ErrorKind::PermissionDenied
@@ -275,25 +279,32 @@ fn create_log_file(path: &Path) -> std::io::Result<File> {
   OpenOptions::new().append(true).open(path)
 }
 
-pub(super) async fn read_credential(
-  reader: &mut (impl AsyncRead + Unpin),
-) -> anyhow::Result<Option<SessionCredential>> {
-  let mut header = [0; 2];
-  if reader.read(&mut header[..1]).await? == 0 {
+pub(super) async fn read_channels(
+  reader: &mut tokio::net::unix::OwnedReadHalf,
+  version: &str,
+) -> anyhow::Result<Option<ChildChannels>> {
+  let mut marker = [0];
+  if reader.read(&mut marker).await? == 0 {
     return Ok(None);
   }
-  reader.read_exact(&mut header[1..]).await?;
-  let length = usize::from(u16::from_be_bytes(header));
-  ensure!(
-    length != 0 && length + 2 <= MAX_CREDENTIAL_FRAME,
-    "Invalid service credential length"
-  );
-  let mut frame = Zeroizing::new(vec![0; length + 2]);
-  frame[..2].copy_from_slice(&header);
-  reader.read_exact(&mut frame[2..]).await?;
-  Ok(Some(SessionCredential::decode_frame(&frame)?))
+  ensure!(marker == [1], "Invalid supervisor response");
+  let mut stream = crate::service::transport::ipc::unix::receive(reader.as_ref()).await?;
+  let size = stream.read_u8().await?;
+  let mut data = vec![0; usize::from(size)];
+  stream.read_exact(&mut data).await?;
+  ensure!(data == version.as_bytes(), "Service product version mismatch");
+  Ok(Some(ChildChannels::new(stream)))
 }
-
+#[cfg(test)]
+pub(super) fn test_channels() -> ChildChannels {
+  let (client, mut server) = tokio::net::UnixStream::pair().unwrap();
+  tokio::spawn(async move {
+    while let Ok(Some(mut peer)) = crate::service::transport::ipc::unix::next_stream(&mut server).await {
+      let _ = peer.read_u8().await;
+    }
+  });
+  ChildChannels::new(client)
+}
 #[cfg(test)]
 mod tests {
   use std::io::Write;
@@ -301,38 +312,34 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn only_manual_launches_raise_an_existing_window() {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio::net::TcpListener;
-
-    for (mode, expected) in [
-      (GuiLaunchMode::Manual, "POST /active-gui"),
-      (GuiLaunchMode::Autostart, "GET /health"),
-      (GuiLaunchMode::Minimized, "GET /health"),
+  async fn only_manual_launches_raise_the_gui() {
+    for (mode, explicit, expected) in [
+      (GuiLaunchMode::Manual, false, 1),
+      (GuiLaunchMode::Autostart, false, 0),
+      (GuiLaunchMode::Minimized, false, 0),
+      (GuiLaunchMode::Manual, true, 0),
     ] {
-      let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-      let endpoint = format!("http://{}", listener.local_addr().unwrap());
-      let service = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut lines = BufReader::new(&mut stream).lines();
-        let request = lines.next_line().await.unwrap().unwrap();
-        while let Some(line) = lines.next_line().await.unwrap() {
-          if line.is_empty() {
-            break;
-          }
-        }
-        stream
-          .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-          .await
-          .unwrap();
-        request
+      let (mut client, mut server) = tokio::net::UnixStream::pair().unwrap();
+      let peer = tokio::spawn(async move {
+        assert_eq!(server.read_u8().await.unwrap(), expected);
+        let size = server.read_u16().await.unwrap() as usize;
+        assert!(size <= 4096);
+        let mut bytes = vec![0; size];
+        server.read_exact(&mut bytes).await.unwrap();
+        server.write_u8(1).await.unwrap();
       });
-      let launcher = DesktopLauncher::new("test").mode(mode);
-      assert!(launcher.activate_or_reject_at(&endpoint).await.unwrap());
-      assert_eq!(service.await.unwrap(), format!("{expected} HTTP/1.1"));
+      let result = DesktopLauncher::new("test")
+        .mode(mode)
+        .activate(&mut client, explicit)
+        .await;
+      peer.await.unwrap();
+      if explicit {
+        assert!(result.is_err())
+      } else {
+        assert!(result.unwrap())
+      }
     }
   }
-
   #[test]
   fn desktop_log_starts_fresh_and_service_writes_preserve_gui_logs() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -348,17 +355,5 @@ mod tests {
       std::fs::read_to_string(&path).unwrap(),
       "[gpservice] started\n[gpgui] initialized\n[gpservice] connected\n"
     );
-  }
-
-  #[tokio::test]
-  async fn credential_channel_distinguishes_clean_close_from_truncated_or_oversized_frames() {
-    assert!(read_credential(&mut &[][..]).await.unwrap().is_none());
-    assert!(read_credential(&mut &[0][..]).await.is_err());
-    assert!(read_credential(&mut &[0, 0][..]).await.is_err());
-    assert!(read_credential(&mut &[255, 255][..]).await.is_err());
-    let credential = SessionCredential::generate(uuid::Uuid::new_v4(), "test").unwrap();
-    let frame = credential.encode_frame().unwrap();
-    let decoded = read_credential(&mut frame.as_slice()).await.unwrap().unwrap();
-    assert_eq!(decoded.session_id(), credential.session_id());
   }
 }

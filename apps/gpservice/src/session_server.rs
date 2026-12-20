@@ -5,28 +5,23 @@ use gpapi::{
   gui::DesktopActivation,
   os_profile::HostIdentity,
   service::{
-    event::WsEvent,
+    event::ProtocolEvent,
     transport::{CloseReason, ServerMessage},
     vpn_env::{HostInfo, VpnEnv},
     vpn_state::VpnState,
   },
   session::desktop::tunnel::{TunnelStatisticsSnapshot, TunnelUnavailableReason},
-  utils::lock_file::LockFile,
 };
 use log::{info, warn};
 use openconnect::find_vpnc_script;
-use tokio::{
-  net::TcpListener,
-  sync::{Mutex, Semaphore, mpsc, oneshot, watch},
-};
+use tokio::sync::{Mutex, Semaphore, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+  attachment::{ConnectionCommand, ConnectionControl},
   request_dispatcher::RequestDispatcher,
-  routes,
   session_registry::{HandshakePermit, PreparedAttach, SessionError, SessionRegistry},
-  ws_connection::{ConnectionCommand, ConnectionControl},
 };
 
 struct ServiceState {
@@ -57,7 +52,7 @@ impl ServiceState {
   }
 }
 
-pub(crate) struct WsServerContext {
+pub(crate) struct SessionServerContext {
   product_version: &'static str,
   registry: Arc<SessionRegistry>,
   dispatcher: Arc<RequestDispatcher>,
@@ -68,7 +63,7 @@ pub(crate) struct WsServerContext {
   pub(crate) patch_checks: Arc<crate::windows_patches::PatchChecks>,
 }
 
-impl WsServerContext {
+impl SessionServerContext {
   pub fn new(
     product_version: &'static str,
     registry: Arc<SessionRegistry>,
@@ -191,21 +186,21 @@ impl WsServerContext {
     state.refresh_demand();
   }
 
-  pub async fn send_event(&self, event: WsEvent) {
+  pub async fn send_event(&self, event: ProtocolEvent) {
     self.broadcast_event(event, None).await;
   }
 
   pub async fn activate_gui(&self, activation: Option<DesktopActivation>) {
-    self.broadcast_event(WsEvent::ActiveGui, activation).await;
+    self.broadcast_event(ProtocolEvent::ActiveGui, activation).await;
   }
 
-  async fn broadcast_event(&self, event: WsEvent, activation: Option<DesktopActivation>) {
+  async fn broadcast_event(&self, event: ProtocolEvent, activation: Option<DesktopActivation>) {
     let mut state = self.state.lock().await;
-    if let WsEvent::VpnEnv(env) = &event {
+    if let ProtocolEvent::VpnEnv(env) = &event {
       state.snapshot = env.clone();
-    } else if let WsEvent::VpnState(vpn_state) = &event {
+    } else if let ProtocolEvent::VpnState(vpn_state) = &event {
       state.snapshot.vpn_state = vpn_state.clone();
-    } else if let WsEvent::TunnelState(tunnel) = &event {
+    } else if let ProtocolEvent::TunnelState(tunnel) = &event {
       state.snapshot.tunnel_state = tunnel.clone();
     }
 
@@ -281,7 +276,7 @@ impl WsServerContext {
     state.refresh_demand();
     let tunnel_state = state.tunnel.monitor.as_ref().map(|monitor| monitor.state());
     drop(state);
-    self.send_event(WsEvent::TunnelState(tunnel_state)).await;
+    self.send_event(ProtocolEvent::TunnelState(tunnel_state)).await;
     let state = self.state.lock().await;
     let snapshot = match &state.tunnel.monitor {
       Some(monitor) => monitor.statistics(),
@@ -312,7 +307,7 @@ impl WsServerContext {
       .is_none_or(|previous| previous.tunnel_id != current.tunnel_id || previous.sequence != current.sequence);
     drop(state);
     if changed {
-      self.send_event(WsEvent::TunnelState(Some(current))).await;
+      self.send_event(ProtocolEvent::TunnelState(Some(current))).await;
     }
     let state = self.state.lock().await;
     if state.tunnel.attempt != attempt {
@@ -326,36 +321,34 @@ impl WsServerContext {
   }
 }
 
-pub(crate) struct WsServer {
-  ctx: Arc<WsServerContext>,
+pub(crate) struct SessionServer {
+  ctx: Arc<SessionServerContext>,
   cancel_token: CancellationToken,
-  lock_file: Arc<LockFile>,
+
   vpn_state_rx: watch::Receiver<VpnState>,
 }
 
-impl WsServer {
+impl SessionServer {
   pub fn new(
     product_version: &'static str,
     registry: Arc<SessionRegistry>,
     dispatcher: Arc<RequestDispatcher>,
     vpn_state_rx: watch::Receiver<VpnState>,
-    lock_file: Arc<LockFile>,
   ) -> Self {
     Self {
-      ctx: Arc::new(WsServerContext::new(
+      ctx: Arc::new(SessionServerContext::new(
         product_version,
         registry,
         dispatcher,
         &vpn_state_rx,
       )),
       cancel_token: CancellationToken::new(),
-      lock_file,
+
       vpn_state_rx,
     }
   }
 
-  #[cfg(unix)]
-  pub fn context(&self) -> Arc<WsServerContext> {
+  pub fn context(&self) -> Arc<SessionServerContext> {
     Arc::clone(&self.ctx)
   }
 
@@ -363,17 +356,10 @@ impl WsServer {
     self.cancel_token.clone()
   }
 
-  pub async fn start(&self, shutdown_tx: mpsc::Sender<()>, ready_tx: oneshot::Sender<()>) {
-    let listener = match self.start_tcp_server().await {
-      Ok(listener) => listener,
-      Err(err) => {
-        warn!("Failed to start WS server: {err}");
-        let _ = shutdown_tx.send(()).await;
-        return;
-      }
-    };
-    let _ = ready_tx.send(());
-
+  pub async fn start(&self, shutdown_tx: mpsc::Sender<()>) {
+    self.run(shutdown_tx, std::future::pending()).await;
+  }
+  async fn run(&self, shutdown_tx: mpsc::Sender<()>, listener: impl std::future::Future<Output = anyhow::Result<()>>) {
     #[cfg(windows)]
     let patch_task = {
       let checks = self.ctx.patch_checks.clone();
@@ -385,13 +371,13 @@ impl WsServer {
         info!("VPN state watch task completed");
       }
       _ = watch_tunnel(self.ctx.dispatcher.subscribe_tunnel(), Arc::clone(&self.ctx)) => {}
-      result = axum::serve(listener, routes::routes(Arc::clone(&self.ctx))) => {
+      result = listener => {
         if let Err(err) = result {
-          warn!("WS server stopped: {err}");
+          warn!("Desktop listener stopped: {err}");
         }
       }
       _ = self.cancel_token.cancelled() => {
-        info!("WS server cancelled");
+        info!("Desktop listener cancelled");
       }
     }
     self.cancel_token.cancel();
@@ -401,12 +387,9 @@ impl WsServer {
     let _ = shutdown_tx.send(()).await;
   }
 
-  async fn start_tcp_server(&self) -> anyhow::Result<TcpListener> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let port = listener.local_addr()?.port();
-    info!("WS server listening on port: {port}");
-    self.lock_file.lock(&port.to_string())?;
-    Ok(listener)
+  #[cfg(all(unix, debug_assertions))]
+  pub async fn start_native(&self, shutdown_tx: mpsc::Sender<()>, listener: crate::dev_bootstrap::DevBootstrap) {
+    self.run(shutdown_tx, listener.start()).await;
   }
 }
 
@@ -440,11 +423,11 @@ fn fit_tunnel_message(message: &mut ServerMessage) -> Result<(), ()> {
     ServerMessage::Attached { snapshot, .. }
     | ServerMessage::Snapshot { snapshot, .. }
     | ServerMessage::Event {
-      event: WsEvent::VpnEnv(snapshot),
+      event: ProtocolEvent::VpnEnv(snapshot),
       ..
     } => &mut snapshot.tunnel_state,
     ServerMessage::Event {
-      event: WsEvent::TunnelState(tunnel),
+      event: ProtocolEvent::TunnelState(tunnel),
       ..
     } => tunnel,
     _ => return Err(()),
@@ -469,14 +452,14 @@ mod tests {
   use std::sync::{Arc, atomic::AtomicBool};
 
   use gpapi::{
-    service::{event::WsEvent, transport::ServerMessage},
+    service::{event::ProtocolEvent, transport::ServerMessage},
     utils::redact::Redaction,
   };
   use tokio::sync::{mpsc, watch};
 
   use super::*;
 
-  fn context() -> (Arc<WsServerContext>, Arc<SessionRegistry>) {
+  fn context() -> (Arc<SessionServerContext>, Arc<SessionRegistry>) {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
     let dispatcher = Arc::new(RequestDispatcher::new(
       crate::vpn_task::LifecycleHandle::for_tests(),
@@ -487,7 +470,7 @@ mod tests {
     ));
     let (_, state_rx) = watch::channel(VpnState::Disconnected);
     (
-      Arc::new(WsServerContext::new(
+      Arc::new(SessionServerContext::new(
         env!("CARGO_PKG_VERSION"),
         registry.clone(),
         dispatcher,
@@ -498,47 +481,31 @@ mod tests {
   }
 
   async fn attach(
-    context: &WsServerContext,
+    context: &SessionServerContext,
     registry: &Arc<SessionRegistry>,
   ) -> (ConnectionControl, Uuid, u64, mpsc::Receiver<ConnectionCommand>) {
-    let credential = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
-    let permit = registry
-      .begin_handshake(
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.product_version(),
-      )
-      .unwrap();
+    let info = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
+    let permit = registry.begin_handshake(info.session_id()).unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     let (control, _) = ConnectionControl::new(Uuid::new_v4(), tx);
     let prepared = context.prepare_connection(&permit, control.clone()).await.unwrap();
     rx.recv().await.unwrap();
     context.commit_connection(&permit, &control).await.unwrap();
-    (control, credential.session_id(), prepared.generation, rx)
+    (control, info.session_id(), prepared.generation, rx)
   }
 
   #[tokio::test]
   async fn active_gui_forwards_the_launch_context_once() {
     let (context, registry) = context();
     let (_control, _, _, mut commands) = attach(&context, &registry).await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}/active-gui", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, crate::routes::routes(context)).await });
-    let client = gpapi::utils::request::client_builder().no_proxy().build().unwrap();
-
-    let response = client
-      .post(&endpoint)
-      .json(&serde_json::json!({
-        "startupId": "launcher_TIME1234",
-        "waylandToken": "compositor-token"
-      }))
-      .send()
-      .await
-      .unwrap();
-    assert!(response.status().is_success());
-
+    context
+      .activate_gui(Some(
+        serde_json::from_value(serde_json::json!({"startupId":"launcher_TIME1234","waylandToken":"compositor-token"}))
+          .unwrap(),
+      ))
+      .await;
     let ConnectionCommand::Send(ServerMessage::Event {
-      event: WsEvent::ActiveGui,
+      event: ProtocolEvent::ActiveGui,
       activation: Some(activation),
       ..
     }) = commands.try_recv().unwrap()
@@ -548,16 +515,15 @@ mod tests {
     assert_eq!(activation.x11_timestamp(), Some(1234));
     assert_eq!(activation.wayland_token(), Some("compositor-token"));
 
-    assert!(client.post(&endpoint).send().await.unwrap().status().is_success());
+    context.activate_gui(None).await;
     assert!(matches!(
       commands.try_recv(),
       Ok(ConnectionCommand::Send(ServerMessage::Event {
-        event: WsEvent::ActiveGui,
+        event: ProtocolEvent::ActiveGui,
         activation: None,
         ..
       }))
     ));
-    server.abort();
   }
 
   #[tokio::test]
@@ -662,7 +628,7 @@ mod tests {
     let snapshot = snapshot_with_routes();
     let mut message = ServerMessage::Event {
       revision: 1,
-      event: WsEvent::VpnEnv(snapshot),
+      event: ProtocolEvent::VpnEnv(snapshot),
       activation: None,
     };
     let original = serde_json::to_vec(&message).unwrap();
@@ -707,14 +673,8 @@ mod tests {
   #[tokio::test]
   async fn resync_snapshot_is_ordered_with_state_events() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
-    let permit = registry
-      .begin_handshake(
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.product_version(),
-      )
-      .unwrap();
+    let info = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
+    let permit = registry.begin_handshake(info.session_id()).unwrap();
     let dispatcher = Arc::new(RequestDispatcher::new(
       crate::vpn_task::LifecycleHandle::for_tests(),
       Arc::new(AtomicBool::new(false)),
@@ -723,7 +683,7 @@ mod tests {
       false,
     ));
     let (_state_tx, state_rx) = watch::channel(VpnState::Disconnected);
-    let context = Arc::new(WsServerContext::new(
+    let context = Arc::new(SessionServerContext::new(
       env!("CARGO_PKG_VERSION"),
       registry,
       dispatcher,
@@ -739,7 +699,7 @@ mod tests {
 
     let (snapshot_result, ()) = tokio::join!(
       context.send_snapshot(&control),
-      context.send_event(WsEvent::VpnState(VpnState::Disconnected)),
+      context.send_event(ProtocolEvent::VpnState(VpnState::Disconnected)),
     );
     snapshot_result.unwrap();
     let first = rx.recv().await.unwrap();
@@ -764,7 +724,7 @@ mod tests {
   #[tokio::test]
   async fn removed_prepared_candidate_cannot_commit_takeover() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
-    let credential = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
+    let info = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
     let dispatcher = Arc::new(RequestDispatcher::new(
       crate::vpn_task::LifecycleHandle::for_tests(),
       Arc::new(AtomicBool::new(false)),
@@ -773,51 +733,41 @@ mod tests {
       false,
     ));
     let (_state_tx, state_rx) = watch::channel(VpnState::Disconnected);
-    let context = Arc::new(WsServerContext::new(
+    let context = Arc::new(SessionServerContext::new(
       env!("CARGO_PKG_VERSION"),
       Arc::clone(&registry),
       dispatcher,
       &state_rx,
     ));
 
-    let first = registry
-      .begin_handshake(
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.product_version(),
-      )
-      .unwrap();
+    let first = registry.begin_handshake(info.session_id()).unwrap();
     let (first_tx, mut first_rx) = mpsc::channel(4);
     let (first_control, _first_close) = ConnectionControl::new(Uuid::new_v4(), first_tx);
     context.prepare_connection(&first, first_control.clone()).await.unwrap();
     first_rx.recv().await.unwrap();
     context.commit_connection(&first, &first_control).await.unwrap();
 
-    let reconnect = registry
-      .begin_handshake(
-        credential.service_instance_id(),
-        credential.session_id(),
-        credential.product_version(),
-      )
-      .unwrap();
+    let reconnect = registry.begin_handshake(info.session_id()).unwrap();
     let (candidate_tx, _candidate_rx) = mpsc::channel(1);
     let (candidate, _candidate_close) = ConnectionControl::new(Uuid::new_v4(), candidate_tx);
     context.prepare_connection(&reconnect, candidate.clone()).await.unwrap();
-    context.send_event(WsEvent::VpnState(VpnState::Disconnected)).await;
+    context
+      .send_event(ProtocolEvent::VpnState(VpnState::Disconnected))
+      .await;
 
     assert!(context.commit_connection(&reconnect, &candidate).await.is_err());
-    assert!(registry.is_current(credential.session_id(), 1));
+    assert!(registry.is_current(info.session_id(), 1));
   }
 }
 
-async fn watch_vpn_state(mut vpn_state_rx: watch::Receiver<VpnState>, ctx: Arc<WsServerContext>) {
+async fn watch_vpn_state(mut vpn_state_rx: watch::Receiver<VpnState>, ctx: Arc<SessionServerContext>) {
   while vpn_state_rx.changed().await.is_ok() {
     let vpn_state = vpn_state_rx.borrow_and_update().clone();
-    ctx.send_event(WsEvent::VpnState(vpn_state)).await;
+    ctx.send_event(ProtocolEvent::VpnState(vpn_state)).await;
   }
 }
 
-async fn watch_tunnel(mut binding_rx: watch::Receiver<crate::vpn_task::TunnelBinding>, ctx: Arc<WsServerContext>) {
+async fn watch_tunnel(mut binding_rx: watch::Receiver<crate::vpn_task::TunnelBinding>, ctx: Arc<SessionServerContext>) {
   loop {
     let binding = binding_rx.borrow_and_update().clone();
     let mut updates = binding.monitor.as_ref().map(|monitor| monitor.subscribe());

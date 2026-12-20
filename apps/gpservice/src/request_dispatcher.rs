@@ -2,7 +2,7 @@ use std::sync::{Arc, atomic::AtomicBool};
 
 use gpapi::{
   service::{
-    request::{UpdateGuiRequest, UpdateLogLevelRequest, WsRequest},
+    request::{ServiceRequest, UpdateGuiRequest, UpdateLogLevelRequest},
     transport::{ServiceErrorCode, ServiceResult},
   },
   utils::redact::Redaction,
@@ -25,7 +25,7 @@ pub(crate) enum PendingDispatch {
     edited_report: Option<Arc<str>>,
   },
   Drain(Option<crate::vpn_task::AttemptDrain>),
-  Other(WsRequest),
+  Other(ServiceRequest),
 }
 
 pub(crate) struct ConnectionPreparation {
@@ -97,13 +97,13 @@ impl RequestDispatcher {
 
   pub fn dispatch_lifecycle(
     &self,
-    request: WsRequest,
+    request: ServiceRequest,
     desktop_uid: Option<u32>,
     edited_report: Option<Arc<str>>,
     authority: Option<SessionAuthority>,
   ) -> Result<PendingDispatch, ServiceResult> {
     match request {
-      WsRequest::Connect(request) => {
+      ServiceRequest::Connect(request) => {
         if let Err(message) = self.validate_connect_request(&request) {
           return Err(ServiceResult::rejected(ServiceErrorCode::InvalidRequest, message));
         }
@@ -165,7 +165,7 @@ impl RequestDispatcher {
           edited_report,
         })
       }
-      WsRequest::StopNonTunnelAttachment { connection_id } => {
+      ServiceRequest::StopNonTunnelAttachment { connection_id } => {
         let authority = authority
           .ok_or_else(|| ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "Connection session is missing"))?;
         let drain =
@@ -174,19 +174,19 @@ impl RequestDispatcher {
             .stop_non_tunnel_attachment(authority.session_id, authority.generation, connection_id)?;
         Ok(PendingDispatch::Drain(drain))
       }
-      WsRequest::AbandonReconnect { attempt } => {
+      ServiceRequest::AbandonReconnect { attempt } => {
         let authority = authority
           .ok_or_else(|| ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "Connection session is missing"))?;
         self.lifecycle.abandon_reconnect(attempt, authority.session_id);
         Err(ServiceResult::Accepted)
       }
-      WsRequest::Disconnect(_) => Err(self.lifecycle.request_disconnect()),
+      ServiceRequest::Disconnect(_) => Err(self.lifecycle.request_disconnect()),
       request => Ok(PendingDispatch::Other(request)),
     }
   }
 
   #[cfg(test)]
-  pub async fn dispatch(&self, request: WsRequest) -> ServiceResult {
+  pub async fn dispatch(&self, request: ServiceRequest) -> ServiceResult {
     match self.dispatch_lifecycle(request, None, None, None) {
       Ok(request) => self.dispatch_pending(request).await,
       Err(result) => result,
@@ -224,7 +224,7 @@ impl RequestDispatcher {
     };
 
     match request {
-      WsRequest::RestartGui => {
+      ServiceRequest::RestartGui => {
         if !self.gui_management_enabled {
           return ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "GUI restart is unavailable on macOS");
         }
@@ -234,13 +234,13 @@ impl RequestDispatcher {
           .store(true, std::sync::atomic::Ordering::SeqCst);
         ServiceResult::Accepted
       }
-      WsRequest::UpdateGui(request) => {
+      ServiceRequest::UpdateGui(request) => {
         if !self.gui_management_enabled {
           return ServiceResult::rejected(ServiceErrorCode::InvalidRequest, "GUI update is unavailable on macOS");
         }
         self.update_gui(request).await
       }
-      WsRequest::GetVpncScriptMetadata => {
+      ServiceRequest::GetVpncScriptMetadata => {
         #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
         {
           match gpservice::vpnc_script::metadata() {
@@ -256,7 +256,7 @@ impl RequestDispatcher {
           ServiceResult::VpncScriptMetadata(None)
         }
       }
-      WsRequest::UpdateLogLevel(UpdateLogLevelRequest(level)) => {
+      ServiceRequest::UpdateLogLevel(UpdateLogLevelRequest(level)) => {
         let level = level.parse().unwrap_or(log::Level::Info);
         info!("Updating log level to: {level}");
         if let Err(err) = gpapi::logger::set_max_level(level) {
@@ -264,18 +264,18 @@ impl RequestDispatcher {
         }
         ServiceResult::Accepted
       }
-      WsRequest::Connect(_)
-      | WsRequest::AbandonReconnect { .. }
-      | WsRequest::StopNonTunnelAttachment { .. }
-      | WsRequest::Disconnect(_)
-      | WsRequest::StoreEditedHipReportChunk(_)
-      | WsRequest::PreviewHipReport(_)
-      | WsRequest::GetHipApprovalStatus { .. }
-      | WsRequest::ReadHipPreviewChunk(_)
-      | WsRequest::GetLastSubmittedHipReport
-      | WsRequest::SetTunnelStatisticsEnabled { .. }
-      | WsRequest::SetWindowsPatchInterest { .. }
-      | WsRequest::RefreshWindowsPatches { .. } => {
+      ServiceRequest::Connect(_)
+      | ServiceRequest::AbandonReconnect { .. }
+      | ServiceRequest::StopNonTunnelAttachment { .. }
+      | ServiceRequest::Disconnect(_)
+      | ServiceRequest::StoreEditedHipReportChunk(_)
+      | ServiceRequest::PreviewHipReport(_)
+      | ServiceRequest::GetHipApprovalStatus { .. }
+      | ServiceRequest::ReadHipPreviewChunk(_)
+      | ServiceRequest::GetLastSubmittedHipReport
+      | ServiceRequest::SetTunnelStatisticsEnabled { .. }
+      | ServiceRequest::SetWindowsPatchInterest { .. }
+      | ServiceRequest::RefreshWindowsPatches { .. } => {
         unreachable!("session-bound request was already dispatched")
       }
     }
@@ -355,7 +355,7 @@ mod tests {
       false,
       true,
     );
-    let ServiceResult::Rejected(rejection) = dispatcher.dispatch(WsRequest::RestartGui).await else {
+    let ServiceResult::Rejected(rejection) = dispatcher.dispatch(ServiceRequest::RestartGui).await else {
       panic!("brokered mode accepted GUI restart");
     };
     assert_eq!(rejection.code(), ServiceErrorCode::InvalidRequest);
@@ -363,7 +363,8 @@ mod tests {
     let gateway = Gateway::new("Gateway".into(), "vpn.example.com".into());
     let info = gpapi::service::vpn_state::ConnectInfo::new("portal.example.com".into(), gateway.clone(), vec![gateway]);
     let request = test_request(info).with_certificate(Some("/Users/example/client.pem".to_string()));
-    let ServiceResult::Rejected(rejection) = dispatcher.dispatch(WsRequest::Connect(Box::new(request))).await else {
+    let ServiceResult::Rejected(rejection) = dispatcher.dispatch(ServiceRequest::Connect(Box::new(request))).await
+    else {
       panic!("brokered mode accepted a root-readable identity path");
     };
     assert_eq!(rejection.code(), ServiceErrorCode::InvalidRequest);

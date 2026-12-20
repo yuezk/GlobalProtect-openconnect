@@ -16,8 +16,6 @@ clap.workspace = true
 anyhow.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tokio-util.workspace = true
-axum = { workspace = true, features = ["json", "ws"] }
-futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 env_logger.workspace = true
@@ -42,7 +40,6 @@ mac_address = "1.2.1"
 
 [dev-dependencies]
 openssl.workspace = true
-tokio-tungstenite.workspace = true
 
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
 gpvpnc = { path = "../../crates/gpvpnc" }

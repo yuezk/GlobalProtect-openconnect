@@ -1,3 +1,4 @@
+use super::desktop_launcher::ChildChannels;
 use super::{
   command_runner::{ChildInput, run_observed},
   rendering_recovery::{
@@ -5,7 +6,7 @@ use super::{
     is_crash_exit,
   },
 };
-use crate::{gui::GuiVariant, service::transport::SessionCredential};
+use crate::gui::GuiVariant;
 use anyhow::Context;
 use std::{
   cell::Cell,
@@ -16,12 +17,12 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-/// Monitor a credential-bearing desktop child; the owner cancels and joins this attempt.
+/// Monitor a supervised desktop child; the owner cancels and joins this attempt.
 pub(super) async fn launch_desktop_child(
   name: &'static str,
   command: Command,
   envs: Option<&HashMap<String, String>>,
-  credential: &SessionCredential,
+  channels: &ChildChannels,
   cancellation: &CancellationToken,
   interface: Option<GuiVariant>,
 ) -> anyhow::Result<ExitStatus> {
@@ -41,7 +42,11 @@ pub(super) async fn launch_desktop_child(
     ),
     None => Box::new(std::io::stderr()),
   };
-  let frame = credential.encode_frame()?;
+  let socket = crate::service::transport::ipc::unix::request(&mut *channels.lock().await)
+    .await
+    .context("Failed to obtain a desktop channel")?
+    .into_std()?;
+  socket.set_nonblocking(false)?;
   let cancellation = cancellation.clone();
 
   tokio::task::spawn_blocking(move || {
@@ -68,7 +73,7 @@ pub(super) async fn launch_desktop_child(
         gbm_failed.set(detect_gbm_failure && diagnostic.should_retry_gbm(retry_eligible));
       },
       &mut sink,
-      ChildInput::Frame(&frame),
+      ChildInput::Channel(socket),
     );
     if gbm_failed.get() && !cancellation.is_cancelled() {
       return Err(GbmBufferFailure.into());
@@ -77,9 +82,6 @@ pub(super) async fn launch_desktop_child(
     let output = observed.output;
     if is_crash_exit(output.status) && retry_eligible && diagnostic.matched() {
       return Err(RenderingCrash { status: output.status }.into());
-    }
-    if let Some(error) = observed.input_error {
-      return Err(error.into());
     }
     anyhow::ensure!(output.status.success(), "{name} exited with {}", output.status);
     Ok(output.status)

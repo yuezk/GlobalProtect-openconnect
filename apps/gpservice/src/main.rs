@@ -1,7 +1,6 @@
 #[cfg_attr(windows, path = "cli/windows.rs")]
 mod cli;
-#[cfg(all(unix, any(target_os = "macos", debug_assertions)))]
-mod credential_lease;
+
 #[cfg(unix)]
 mod desktop_client;
 #[cfg(all(debug_assertions, unix))]
@@ -10,22 +9,20 @@ mod dev_bootstrap;
 mod device_anchor;
 #[cfg(unix)]
 mod gui_installation;
-mod handlers;
+
 mod hip_preview;
 mod hip_source;
 #[cfg(target_os = "macos")]
 mod macos_broker;
 mod request_dispatcher;
-mod routes;
-#[cfg(unix)]
-mod runtime_user;
+
+mod attachment;
 mod session_registry;
+mod session_server;
 mod vpn_script;
 mod vpn_task;
 #[cfg(windows)]
 mod windows_patches;
-mod ws_connection;
-mod ws_server;
 
 #[cfg(windows)]
 mod windows_service;
@@ -40,9 +37,8 @@ const VERSION: &str = concat!(
 );
 
 #[cfg(unix)]
-#[tokio::main]
-async fn main() {
-  cli::run().await;
+fn main() {
+  cli::run();
 }
 
 #[cfg(windows)]

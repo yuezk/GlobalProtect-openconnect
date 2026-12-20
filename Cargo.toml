@@ -42,11 +42,8 @@ sysinfo = { version = "0.38.4", default-features = false, features = ["system"] 
 tempfile = "3.8"
 tokio = { version = "1" }
 tokio-util = "0.7"
-tokio-tungstenite = "0.30"
 url = "2.4"
 urlencoding = "2.1.3"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
-futures = { version = "0.3", default-features = false, features = ["std"] }
 futures-util = "0.3"
 uzers = "0.12"
 whoami = "2"
@@ -59,7 +56,6 @@ which = "8"
 uuid = "1"
 netdev = "0.47"
 humantime = "2"
-snow = { version = "0.10", default-features = false, features = ["use-getrandom", "use-curve25519", "use-chacha20poly1305", "use-sha2"] }
 zeroize = "1"
 
 # Tauri dependencies

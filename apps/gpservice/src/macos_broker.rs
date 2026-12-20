@@ -11,17 +11,17 @@ use nix::unistd::Uid;
 use tokio::net::{UnixListener, UnixStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::{credential_lease, session_registry::SessionRegistry};
+use crate::{desktop_client, session_server::SessionServerContext};
 
-pub(crate) const CREDENTIAL_SOCKET: &str = "/var/run/com.yuezk.gpgui/credential.sock";
+pub(crate) const BROKER_SOCKET: &str = "/var/run/com.yuezk.gpgui/session.sock";
 
-pub(crate) struct CredentialServer {
-  registry: Arc<SessionRegistry>,
+pub(crate) struct BrokerServer {
+  ctx: Arc<SessionServerContext>,
 }
 
-impl CredentialServer {
-  pub(crate) fn new(registry: Arc<SessionRegistry>) -> Self {
-    Self { registry }
+impl BrokerServer {
+  pub(crate) fn new(ctx: Arc<SessionServerContext>) -> Self {
+    Self { ctx }
   }
 
   pub(crate) async fn start(
@@ -33,55 +33,62 @@ impl CredentialServer {
       bail!("macOS brokered mode requires root privileges");
     }
 
-    let path = prepare_socket(Path::new(CREDENTIAL_SOCKET), 0)?;
+    let path = prepare_socket(Path::new(BROKER_SOCKET), 0)?;
     let listener = UnixListener::bind(&path)
-      .with_context(|| format!("Failed to bind broker credential socket at {}", path.display()))?;
+      .with_context(|| format!("Failed to bind broker session socket at {}", path.display()))?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    info!("Broker credential socket listening at {}", path.display());
+    info!("Broker session socket listening at {}", path.display());
     let _ = ready.send(());
 
     loop {
-      tokio::select! {
+      let (stream, _) = tokio::select! {
         _ = cancel.cancelled() => break,
-        accepted = listener.accept() => {
-          let (mut stream, _) = accepted?;
-          if peer_uid(&stream)? != 0 {
-            warn!("Rejected non-root broker credential client");
-            continue;
-          }
-          let registry = Arc::clone(&self.registry);
-          tokio::spawn(async move {
-            let identity = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_u32()).await;
-            let uid = match identity {
-              Ok(Ok(0)) => { let _ = stream.write_u8(1).await; return; }
-              Ok(Ok(uid)) => uid,
-              _ => { warn!("Invalid desktop identity from broker"); return; }
-            };
-            if let Err(err) = credential_lease::serve(stream, registry, Some(uid)).await {
-              warn!("Broker credential lease ended: {err}");
-            }
-          });
-        }
+        accepted = listener.accept() => accepted?,
+      };
+      if peer_uid(&stream)? != 0 {
+        warn!("Rejected non-root broker session client");
+        continue;
       }
+      let ctx = self.ctx.clone();
+      let stop = cancel.clone();
+      tokio::spawn(async move {
+        if let Err(err) = serve(stream, ctx, stop).await {
+          warn!("Broker session ended: {err}");
+        }
+      });
     }
-
     drop(listener);
     remove_socket(&path, 0)?;
     Ok(())
   }
 }
 
+async fn serve(mut stream: UnixStream, ctx: Arc<SessionServerContext>, stop: CancellationToken) -> anyhow::Result<()> {
+  let uid = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_u32()).await??;
+  if uid == 0 {
+    stream.write_u8(1).await?;
+    return Ok(());
+  }
+  let control = gpapi::service::transport::ipc::unix::grant(&stream).await?;
+  let info = ctx.registry().issue(ctx.product_version(), Some(uid))?;
+  let id = info.session_id;
+  let result = tokio::select! {
+    result = desktop_client::attachments(control,ctx.clone(),info) => result,
+    _ = stream.read_u8() => Ok(()),
+    _ = stop.cancelled() => Ok(()),
+  };
+  ctx.registry().revoke(id);
+  result
+}
 fn prepare_socket(path: &Path, owner_uid: u32) -> anyhow::Result<PathBuf> {
-  let parent = path
-    .parent()
-    .context("Broker credential socket has no parent directory")?;
+  let parent = path.parent().context("Broker session socket has no parent directory")?;
   if !parent.exists() {
     std::fs::create_dir_all(parent)?;
   }
 
   let metadata = std::fs::symlink_metadata(parent)?;
   if metadata.file_type().is_symlink() || !metadata.is_dir() || metadata.uid() != owner_uid {
-    bail!("Broker credential directory must be a real root-owned directory");
+    bail!("Broker session directory must be a real root-owned directory");
   }
   if metadata.permissions().mode() & 0o077 != 0 {
     std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
@@ -96,7 +103,7 @@ fn remove_socket(path: &Path, owner_uid: u32) -> anyhow::Result<()> {
     Ok(metadata) if metadata.file_type().is_socket() && metadata.uid() == owner_uid => {
       std::fs::remove_file(path)?;
     }
-    Ok(_) => bail!("Refusing to replace an unsafe broker credential path"),
+    Ok(_) => bail!("Refusing to replace an unsafe broker session path"),
     Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
     Err(err) => return Err(err.into()),
   }
@@ -117,7 +124,7 @@ mod tests {
     let temp = tempfile::tempdir().unwrap();
     let owner = Uid::current().as_raw();
     let parent = temp.path().join("runtime");
-    let socket = parent.join("credential.sock");
+    let socket = parent.join("session.sock");
 
     assert_eq!(prepare_socket(&socket, owner).unwrap(), socket);
     assert_eq!(std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777, 0o700);

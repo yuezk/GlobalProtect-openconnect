@@ -23,7 +23,7 @@ helper_dir=$(sudo mktemp -d /var/run/gpservice-dev-helpers.XXXXXX)
 trap 'sudo rm -rf "$helper_dir"' 0
 sudo install -m 755 target/debug/gpclient "$helper_dir/gpclient"
 
-echo "Debug credential socket: $socket"
+echo "Debug IPC socket: $socket"
 sudo env GP_CLIENT_BINARY="$helper_dir/gpclient" target/debug/gpservice \
   --dev-standalone \
   --dev-uid "$uid" \

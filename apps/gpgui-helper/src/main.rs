@@ -4,7 +4,6 @@ mod downloader;
 mod updater;
 mod xembed_tray;
 
-#[tokio::main]
-async fn main() {
+fn main() {
   cli::run()
 }

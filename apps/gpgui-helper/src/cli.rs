@@ -1,15 +1,14 @@
 use clap::Parser;
-use std::io::Read;
+use std::os::unix::net::UnixStream;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use gpapi::{
   clap::InfoLevelVerbosity,
   gui::{GuiTheme, GuiVariant, NATIVE_SHELL_SUPPORTED},
-  service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential},
+  service::transport::ipc::{self, SessionInfo},
 };
 use log::info;
 use tokio::sync::watch;
-use zeroize::Zeroizing;
 
 use crate::updater::{GuiUpdater, Installer};
 
@@ -24,11 +23,11 @@ const VERSION: &str = concat!(
 #[derive(Parser)]
 #[command(version = VERSION)]
 struct Cli {
-  #[arg(long, hide = true, conflicts_with = "service_credential_on_stdin")]
+  #[arg(long, hide = true, conflicts_with = "service_ipc_on_stdin")]
   xembed_tray: bool,
 
-  #[arg(long, help = "Read the service credential from stdin")]
-  service_credential_on_stdin: bool,
+  #[arg(long, help = "Use the private service socket on stdin")]
+  service_ipc_on_stdin: bool,
 
   #[arg(long, default_value = env!("CARGO_PKG_VERSION"), help = "The version of the GUI")]
   gui_version: String,
@@ -47,56 +46,28 @@ impl Cli {
     if self.xembed_tray {
       return crate::xembed_tray::run();
     }
-    let credential = self.read_credential()?;
-    let lease = monitor_credential_lease().context("Failed to monitor service credential lifetime")?;
+    if !self.service_ipc_on_stdin {
+      bail!("Service IPC requires --service-ipc-on-stdin");
+    }
+    let (channel, info) = ipc::unix::bootstrap(gpapi::process::desktop_ipc::take_service_stdin()?)?;
+    self.start(channel, info)
+  }
+  #[tokio::main]
+  async fn start(&self, channel: UnixStream, info: SessionInfo) -> anyhow::Result<()> {
+    let (session, monitor) = ipc::Lease::start(info, tokio::net::UnixStream::from_std(channel)?);
+    let (tx, lease) = watch::channel(true);
+    tokio::spawn(async move {
+      let _ = monitor.await;
+      let _ = tx.send(false);
+    });
     anyhow::ensure!(
       self.gui_variant != GuiVariant::Nsh || NATIVE_SHELL_SUPPORTED,
       "Native Shell is unavailable for this platform"
     );
-    let installer = Installer::new(credential, lease.clone());
+    let (installer, task) = Installer::start(session, lease);
     let updater = GuiUpdater::new(&self.gui_version, self.gui_variant, installer)?;
-    crate::app::run(updater, lease, self.theme)
+    crate::app::run(updater, task, self.theme)
   }
-
-  fn read_credential(&self) -> anyhow::Result<SessionCredential> {
-    if !self.service_credential_on_stdin {
-      bail!("Service credential must be provided via --service-credential-on-stdin");
-    }
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    let mut header = [0_u8; 2];
-    input
-      .read_exact(&mut header)
-      .context("Failed to read service credential header")?;
-    let payload_len = u16::from_be_bytes(header) as usize;
-    if payload_len == 0 || payload_len + header.len() > MAX_CREDENTIAL_FRAME {
-      bail!("Invalid service credential length");
-    }
-    let mut frame = Zeroizing::new(Vec::with_capacity(payload_len + header.len()));
-    frame.extend_from_slice(&header);
-    frame.resize(payload_len + header.len(), 0);
-    input
-      .read_exact(&mut frame[header.len()..])
-      .context("Failed to read service credential")?;
-    SessionCredential::decode_frame(&frame).context("Invalid service credential")
-  }
-}
-
-fn monitor_credential_lease() -> std::io::Result<watch::Receiver<bool>> {
-  let (lease_tx, lease_rx) = watch::channel(true);
-  std::thread::Builder::new()
-    .name("credential-lease".to_owned())
-    .spawn(move || {
-      let stdin = std::io::stdin();
-      close_credential_lease_at_eof(stdin.lock(), lease_tx);
-    })?;
-  Ok(lease_rx)
-}
-
-fn close_credential_lease_at_eof(mut input: impl Read, lease_tx: watch::Sender<bool>) {
-  let mut buffer = [0_u8; 256];
-  while matches!(input.read(&mut buffer), Ok(len) if len > 0) {}
-  let _ = lease_tx.send(false);
 }
 
 fn init_logger(cli: &Cli) {
@@ -119,7 +90,6 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-  use std::io::Cursor;
 
   use super::*;
 
@@ -137,12 +107,5 @@ mod tests {
       );
     }
     assert!(Cli::try_parse_from(["gpgui-helper", "--theme", "invalid"]).is_err());
-  }
-
-  #[test]
-  fn credential_lease_closes_at_eof() {
-    let (lease_tx, lease_rx) = watch::channel(true);
-    close_credential_lease_at_eof(Cursor::new(b"ignored lease bytes"), lease_tx);
-    assert!(!*lease_rx.borrow());
   }
 }

@@ -12,7 +12,7 @@ use log::info;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::service::transport::SessionCredential;
+use super::desktop_launcher::ChildChannels;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuiLaunchMode {
@@ -26,13 +26,13 @@ pub struct GuiLauncher<'a> {
   version: &'a str,
   variant: crate::gui::GuiVariant,
   programs: Vec<PathBuf>,
-  credential: Arc<SessionCredential>,
+  channels: Arc<ChildChannels>,
   mode: GuiLaunchMode,
   envs: Option<HashMap<String, String>>,
 }
 
 impl<'a> GuiLauncher<'a> {
-  pub fn new(version: &'a str, credential: Arc<SessionCredential>, variant: crate::gui::GuiVariant) -> Self {
+  pub fn new(version: &'a str, channels: Arc<ChildChannels>, variant: crate::gui::GuiVariant) -> Self {
     let primary = variant.primary();
     let update_target = variant.update_target();
     let programs = if primary == update_target {
@@ -45,7 +45,7 @@ impl<'a> GuiLauncher<'a> {
       version,
       variant,
       programs,
-      credential,
+      channels,
       mode: GuiLaunchMode::Manual,
       envs: None,
     }
@@ -83,7 +83,7 @@ impl<'a> GuiLauncher<'a> {
     if let Some(program) = self.find_compatible_program(cancellation).await? {
       return Ok(program);
     }
-    super::gui_helper_launcher::GuiHelperLauncher::new(&self.credential)
+    super::gui_helper_launcher::GuiHelperLauncher::new(&self.channels)
       .envs(self.envs.as_ref())
       .gui_version(Some(self.version))
       .variant(self.variant)
@@ -137,7 +137,7 @@ impl<'a> GuiLauncher<'a> {
     {
       cmd.env(crate::gui::FORCE_SHARED_MEMORY, "1");
     }
-    cmd.arg("--service-credential-on-stdin");
+    cmd.arg("--service-ipc-on-stdin");
     match self.mode {
       GuiLaunchMode::Manual => {}
       GuiLaunchMode::Autostart => {
@@ -155,7 +155,7 @@ impl<'a> GuiLauncher<'a> {
       self.variant.binary_name(),
       cmd.into_std(),
       self.envs.as_ref(),
-      &self.credential,
+      &self.channels,
       cancellation,
       Some(self.variant),
     )
@@ -197,7 +197,7 @@ impl<'a> GuiLauncher<'a> {
     listener: &tokio::net::UnixListener,
     explicit_interface: &mut Option<crate::gui::GuiVariant>,
     service_input: &mut (impl tokio::io::AsyncWrite + Unpin),
-    service_output: &mut (impl tokio::io::AsyncRead + Unpin),
+    service_output: &mut tokio::net::unix::OwnedReadHalf,
   ) -> anyhow::Result<ExitStatus> {
     use super::gui_switch;
     use crate::gui::GuiSwitchOutcome;
@@ -239,7 +239,7 @@ impl<'a> GuiLauncher<'a> {
               let selection = command.selection;
               let variant = selection.variant;
               super::nsh_runtime::select(Some(variant), service_input, service_output).await?;
-              let candidate = Self::new(self.version, self.credential.clone(), variant).envs(self.envs.clone());
+              let candidate = Self::new(self.version, self.channels.clone(), variant).envs(self.envs.clone());
               let program = candidate.find_compatible_program(cancellation).await?;
               if program.is_none() && !selection.allow_download {
                 gui_switch::reply(&mut socket, Ok(GuiSwitchOutcome::DownloadRequired)).await?;
@@ -251,10 +251,9 @@ impl<'a> GuiLauncher<'a> {
               let child = loop {
                 service_input.write_all(&[DESKTOP_SWITCH_BEGIN]).await?;
                 pending = true;
-                let credential = super::desktop_launcher::read_credential(service_output).await?
-                  .ok_or_else(|| anyhow::anyhow!("Service closed before issuing the switch credential"))?;
-                anyhow::ensure!(credential.product_version() == self.version, "Service product version mismatch");
-                let launcher = Self::new(self.version, Arc::new(credential), variant)
+                let channels = super::desktop_launcher::read_channels(service_output,self.version).await?
+                  .ok_or_else(|| anyhow::anyhow!("Service closed before issuing the switch channels"))?;
+                let launcher = Self::new(self.version, Arc::new(channels), variant)
                   .mode(GuiLaunchMode::InterfaceSwitch)
                   .envs(self.envs.clone());
                 let executable = match &program {
@@ -301,8 +300,8 @@ impl<'a> GuiLauncher<'a> {
           }
           result = service_output.read(&mut unexpected) => {
             break match result {
-              Ok(0) => Err(anyhow::anyhow!("The privileged service closed its credential channel")),
-              Ok(_) => Err(anyhow::anyhow!("Unexpected service credential data while the GUI is running")),
+              Ok(0) => Err(anyhow::anyhow!("The privileged service closed its control channel")),
+              Ok(_) => Err(anyhow::anyhow!("Unexpected service channels data while the GUI is running")),
               Err(error) => Err(error.into()),
             };
           }
@@ -350,7 +349,7 @@ impl<'a> GuiLauncher<'a> {
     let program = program.to_owned();
     let version = self.version.to_owned();
     let variant = self.variant;
-    let credential = self.credential.clone();
+    let channels = self.channels.clone();
     let mut envs = self.envs.clone();
     if let Some(path) = ready {
       envs
@@ -360,7 +359,7 @@ impl<'a> GuiLauncher<'a> {
     let mode = self.mode;
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
-      GuiLauncher::new(&version, credential, variant)
+      GuiLauncher::new(&version, channels, variant)
         .envs(envs)
         .mode(mode)
         .launch_program(&program, &task_cancel)
@@ -381,7 +380,6 @@ mod tests {
   use std::{fs, os::unix::fs::PermissionsExt};
 
   use tempfile::TempDir;
-  use uuid::Uuid;
 
   use super::*;
 
@@ -404,7 +402,7 @@ mod tests {
       version,
       variant: crate::gui::GuiVariant::Tauri,
       programs,
-      credential: Arc::new(SessionCredential::generate(Uuid::new_v4(), version).unwrap()),
+      channels: Arc::new(crate::process::desktop_launcher::test_channels()),
       mode: GuiLaunchMode::Manual,
       envs: None,
     }
@@ -416,11 +414,10 @@ mod tests {
     let program = dir.path().join("gui");
     let args = dir.path().join("args");
     let mut gui = launcher(VERSION, vec![]);
-    let size = gui.credential.encode_frame().unwrap().len();
     fs::write(
       &program,
       format!(
-        "#!/bin/sh\ndd bs=1 count={size} of=/dev/null 2>/dev/null || exit 1\nprintf '%s' \"$*\" > '{}'\n",
+        "#!/bin/sh\ntest -S /dev/stdin || exit 1\nprintf '%s' \"$*\" > '{}'\n",
         args.display()
       ),
     )
@@ -442,7 +439,7 @@ mod tests {
       );
       assert_eq!(
         fs::read_to_string(&args).unwrap(),
-        format!("--service-credential-on-stdin{suffix}")
+        format!("--service-ipc-on-stdin{suffix}")
       );
     }
   }
@@ -457,13 +454,9 @@ mod tests {
       "GP_LOG_FILE".to_owned(),
       log_file.to_str().unwrap().to_owned(),
     )]));
-    let frame_len = launcher.credential.encode_frame().unwrap().len();
-    // Consume the credential frame like the real GUI before exiting.
     fs::write(
       &program,
-      format!(
-        "#!/bin/sh\ndd bs=1 count={frame_len} of=/dev/null 2>/dev/null || exit 1\nprintf '[gpgui] initialized\\n' >&2\n"
-      ),
+      format!("#!/bin/sh\ntest -S /dev/stdin || exit 1\nprintf '[gpgui] initialized\\n' >&2\n"),
     )
     .unwrap();
     fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
@@ -693,8 +686,8 @@ mod tests {
   #[cfg(target_os = "linux")]
   async fn upgrade_fixture() {
     crate::gui::save_preference(crate::gui::GuiVariant::Nsh).unwrap();
-    let credential = Arc::new(SessionCredential::generate(Uuid::new_v4(), VERSION).unwrap());
-    let selected = GuiLauncher::new(VERSION, credential, crate::gui::saved_preference().unwrap().unwrap());
+    let channels = Arc::new(crate::process::desktop_launcher::test_channels());
+    let selected = GuiLauncher::new(VERSION, channels, crate::gui::saved_preference().unwrap().unwrap());
     let program = selected.resolve_program(&CancellationToken::new()).await.unwrap();
     assert_eq!(program.file_name().unwrap(), "gpgui-nsh");
   }
@@ -703,12 +696,7 @@ mod tests {
   #[ignore = "subprocess download helper fixture"]
   #[cfg(target_os = "linux")]
   fn upgrade_helper_fixture() {
-    use std::io::Read;
-    let mut input = std::io::stdin().lock();
-    let mut header = [0; 2];
-    input.read_exact(&mut header).unwrap();
-    let mut frame = zeroize::Zeroizing::new(vec![0; usize::from(u16::from_be_bytes(header))]);
-    input.read_exact(&mut frame).unwrap();
+    let _stream = crate::process::desktop_ipc::take_stdin().unwrap();
     let directory = PathBuf::from(std::env::var_os("GP_SWITCH_DIRECTORY").unwrap());
     fs::write(
       directory.join("gpgui-nsh"),
@@ -722,12 +710,7 @@ mod tests {
   #[ignore = "subprocess GUI fixture"]
   #[cfg(target_os = "linux")]
   fn gui_process_fixture() {
-    use std::io::Read;
-    let mut input = std::io::stdin().lock();
-    let mut header = [0; 2];
-    input.read_exact(&mut header).unwrap();
-    let mut frame = zeroize::Zeroizing::new(vec![0; usize::from(u16::from_be_bytes(header))]);
-    input.read_exact(&mut frame).unwrap();
+    let _stream = crate::process::desktop_ipc::take_stdin().unwrap();
     let directory = PathBuf::from(std::env::var_os("GP_SWITCH_DIRECTORY").unwrap());
     let variant = std::env::var("GP_SWITCH_GUI_VARIANT").unwrap();
     let scenario = std::env::var("GP_SWITCH_SCENARIO").unwrap();
@@ -770,22 +753,27 @@ mod tests {
     let runtime_too_old = scenario.starts_with("runtime-too-old");
     let listener = super::super::gui_switch::SwitchListener::new().unwrap();
     let (mut service_input, mut control) = tokio::io::duplex(64);
-    let (mut service_output, mut credentials) = tokio::io::duplex(2048);
+    let (output, mut responses) = tokio::net::UnixStream::pair().unwrap();
+    let (mut service_output, _keep) = output.into_split();
     let service_marker = directory.join("service-switch-started");
     let service = tokio::spawn(async move {
       loop {
         let message = control.read_u8().await.unwrap();
         match message {
           DESKTOP_GUI_INSTALLER => {
-            credentials.write_all(&[u8::from(!runtime_too_old)]).await.unwrap();
+            responses.write_all(&[u8::from(!runtime_too_old)]).await.unwrap();
           }
           DESKTOP_SWITCH_BEGIN => {
             fs::write(&service_marker, "").unwrap();
-            let credential = SessionCredential::generate(Uuid::new_v4(), VERSION).unwrap();
-            credentials
-              .write_all(&credential.encode_frame().unwrap())
-              .await
-              .unwrap();
+            responses.write_u8(1).await.unwrap();
+            let mut factory = crate::service::transport::ipc::unix::grant(&responses).await.unwrap();
+            tokio::spawn(async move {
+              factory.write_u8(VERSION.len() as u8).await.unwrap();
+              factory.write_all(VERSION.as_bytes()).await.unwrap();
+              while let Ok(Some(mut peer)) = crate::service::transport::ipc::unix::next_stream(&mut factory).await {
+                let _ = peer.read_u8().await;
+              }
+            });
           }
           DESKTOP_SWITCH_COMMIT | DESKTOP_SWITCH_CANCEL => {}
           _ => panic!("unexpected fixture desktop control"),

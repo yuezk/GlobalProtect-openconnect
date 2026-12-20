@@ -6,8 +6,6 @@ pub mod checksum;
 mod client_tls;
 pub mod crypto;
 #[cfg(feature = "desktop")]
-pub mod endpoint;
-#[cfg(feature = "desktop")]
 pub mod env_utils;
 mod identity_encoding;
 #[cfg(feature = "desktop")]
