@@ -33,7 +33,7 @@ pub(super) fn verify_certificate_signature(
     .as_bytes()
     .ok_or(RequestIdentityError::InvalidCertificate)?;
   Ok(
-    rustls::crypto::ring::default_provider()
+    crate::utils::client_tls::provider()
       .signature_verification_algorithms
       .all
       .iter()

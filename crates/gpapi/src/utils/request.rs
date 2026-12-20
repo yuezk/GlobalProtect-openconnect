@@ -186,7 +186,7 @@ fn write_identity_file(
 /// Ordinary Reqwest construction with the shared rustls provider initialized.
 pub fn client_builder() -> reqwest::ClientBuilder {
   if rustls::crypto::CryptoProvider::get_default().is_none() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = client_tls::provider().install_default();
   }
   reqwest::Client::builder().tls_backend_rustls()
 }

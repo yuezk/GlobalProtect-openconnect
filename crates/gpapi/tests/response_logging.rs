@@ -34,7 +34,7 @@ async fn response(path: &str, status: &str, body: &str) -> reqwest::Response {
     socket.read(&mut request).await.unwrap();
     socket.write_all(data.as_bytes()).await.unwrap();
   });
-  reqwest::Client::builder()
+  gpapi::utils::request::client_builder()
     .no_proxy()
     .build()
     .unwrap()
@@ -46,7 +46,6 @@ async fn response(path: &str, status: &str, body: &str) -> reqwest::Response {
 
 #[tokio::test]
 async fn logs_redacted_xml_at_debug_without_changing_responses_or_exposing_error_bodies() {
-  rustls::crypto::ring::default_provider().install_default().unwrap();
   log::set_logger(&LOGS).unwrap();
   log::set_max_level(LevelFilter::Debug);
   let portal = include_str!("fixtures/portal-response.xml");

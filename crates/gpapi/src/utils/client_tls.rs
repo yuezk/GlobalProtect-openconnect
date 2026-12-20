@@ -15,6 +15,14 @@ use super::{
   request::RequestIdentityError,
 };
 
+#[allow(
+  deprecated,
+  reason = "Keep ring for consistent TLS and client key handling across supported platforms"
+)]
+pub(super) fn provider() -> rustls::crypto::CryptoProvider {
+  rustls::crypto::ring::default_provider()
+}
+
 pub(super) fn pem_certified_key(certificate: &[u8], key: &[u8]) -> anyhow::Result<Arc<CertifiedKey>> {
   let certificates = rustls_pemfile::certs(&mut Cursor::new(certificate))
     .collect::<Result<Vec<_>, _>>()
@@ -39,7 +47,7 @@ pub(super) fn identity_client_builder(
   identity: Arc<CertifiedKey>,
   ignore_server_certificate_errors: bool,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
-  let provider = Arc::new(rustls::crypto::ring::default_provider());
+  let provider = Arc::new(provider());
   let config = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
   let config = if ignore_server_certificate_errors {
     config
