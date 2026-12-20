@@ -12,7 +12,7 @@ use log::info;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::{process::gui_helper_launcher::GuiHelperLauncher, service::transport::SessionCredential};
+use crate::service::transport::SessionCredential;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuiLaunchMode {
@@ -61,19 +61,35 @@ impl<'a> GuiLauncher<'a> {
     self
   }
 
-  pub(crate) async fn resolve_program(
+  pub(crate) async fn resolve_program(&self, cancellation: &CancellationToken) -> anyhow::Result<PathBuf> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    return self
+      .resolve_with_download(cancellation, crate::gui::GuiTheme::System)
+      .await;
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
+    self
+      .find_compatible_program(cancellation)
+      .await?
+      .ok_or_else(|| anyhow::anyhow!("No compatible GP Connect interface is installed"))
+  }
+
+  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  async fn resolve_with_download(
     &self,
     cancellation: &CancellationToken,
-    helper_theme: crate::gui::GuiTheme,
+    theme: crate::gui::GuiTheme,
   ) -> anyhow::Result<PathBuf> {
-    anyhow::ensure!(
-      uzers::get_effective_uid() != 0,
-      "The desktop GUI must not be launched by root"
-    );
     if let Some(program) = self.find_compatible_program(cancellation).await? {
       return Ok(program);
     }
-    self.download_program(cancellation, helper_theme).await?;
+    super::gui_helper_launcher::GuiHelperLauncher::new(&self.credential)
+      .envs(self.envs.as_ref())
+      .gui_version(Some(self.version))
+      .variant(self.variant)
+      .theme(theme)
+      .launch(cancellation)
+      .await?;
     let program = self.variant.update_target();
     tokio::select! {
       biased;
@@ -84,6 +100,10 @@ impl<'a> GuiLauncher<'a> {
   }
 
   async fn find_compatible_program(&self, cancellation: &CancellationToken) -> anyhow::Result<Option<PathBuf>> {
+    anyhow::ensure!(
+      uzers::get_effective_uid() != 0,
+      "The desktop GUI must not be launched by root"
+    );
     for program in &self.programs {
       let result = tokio::select! {
         biased;
@@ -169,22 +189,6 @@ impl<'a> GuiLauncher<'a> {
     Ok(())
   }
 
-  async fn download_program(
-    &self,
-    cancellation: &CancellationToken,
-    theme: crate::gui::GuiTheme,
-  ) -> anyhow::Result<()> {
-    let gui_helper = GuiHelperLauncher::new(&self.credential);
-
-    gui_helper
-      .envs(self.envs.as_ref())
-      .gui_version(Some(self.version))
-      .variant(self.variant)
-      .theme(theme)
-      .launch(cancellation)
-      .await
-  }
-
   #[cfg(target_os = "linux")]
   pub(crate) async fn launch_with_switches(
     &self,
@@ -255,7 +259,7 @@ impl<'a> GuiLauncher<'a> {
                   .envs(self.envs.clone());
                 let executable = match &program {
                   Some(program) => program.clone(),
-                  None => launcher.resolve_program(cancellation, command.theme).await?,
+                  None => launcher.resolve_with_download(cancellation, command.theme).await?,
                 };
                 match launcher.start_and_save(&executable, cancellation).await {
                   Ok(child) => break child,
@@ -509,7 +513,7 @@ mod tests {
     }
     let launcher = launcher(VERSION, vec![first, second]);
     let cancellation = CancellationToken::new();
-    let attempt = launcher.resolve_program(&cancellation, crate::gui::GuiTheme::System);
+    let attempt = launcher.resolve_program(&cancellation);
     tokio::pin!(attempt);
     tokio::select! {
       result = &mut attempt => panic!("version probe exited early: {result:?}"),
@@ -691,10 +695,7 @@ mod tests {
     crate::gui::save_preference(crate::gui::GuiVariant::Nsh).unwrap();
     let credential = Arc::new(SessionCredential::generate(Uuid::new_v4(), VERSION).unwrap());
     let selected = GuiLauncher::new(VERSION, credential, crate::gui::saved_preference().unwrap().unwrap());
-    let program = selected
-      .resolve_program(&CancellationToken::new(), crate::gui::GuiTheme::System)
-      .await
-      .unwrap();
+    let program = selected.resolve_program(&CancellationToken::new()).await.unwrap();
     assert_eq!(program.file_name().unwrap(), "gpgui-nsh");
   }
 

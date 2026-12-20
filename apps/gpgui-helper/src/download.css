@@ -1,0 +1,47 @@
+.gp-download progressbar trough,
+.gp-download progressbar progress {
+  min-height: 6px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  box-shadow: none;
+}
+
+.gp-download progressbar trough {
+  background: alpha(@theme_fg_color, 0.16);
+}
+
+.gp-download progressbar progress {
+  background: mix(#1a78e8, @theme_fg_color, 0.18);
+}
+
+.gp-download button {
+  min-width: 40px;
+  min-height: 28px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 6px;
+  background: #1260bf;
+  box-shadow: none;
+}
+
+.gp-download button, .gp-download button label {
+  color: white;
+  font-size: 13px;
+  font-weight: 500;
+  text-shadow: none;
+}
+
+.gp-download button:hover {
+  background: #1d6aca;
+}
+
+.gp-download button:active {
+  background: #104f9c;
+}
+
+.gp-download button:focus {
+  outline: 2px solid #1c70d9;
+  outline-offset: 2px;
+}

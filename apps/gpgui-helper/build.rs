@@ -8,15 +8,13 @@ fn main() {
   println!("cargo:rerun-if-env-changed=SOURCE_GIT_COMMIT");
   println!("cargo:rerun-if-env-changed=GITHUB_SHA");
 
-  let repo_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set")).join("../../..");
+  let repo_root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set")).join("../..");
   let source_commit = repo_root.join("SOURCE_COMMIT");
   println!("cargo:rerun-if-changed={}", source_commit.display());
   println!(
     "cargo:rustc-env=GPGUI_HELPER_GIT_COMMIT={}",
     resolve_commit(&repo_root, &source_commit)
   );
-
-  tauri_build::build()
 }
 
 fn resolve_commit(repo_root: &PathBuf, source_commit: &PathBuf) -> String {

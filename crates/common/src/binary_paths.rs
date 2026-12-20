@@ -15,7 +15,7 @@ use crate::constants::GP_DOWNLOADED_GUI_BINARY;
 use crate::constants::GP_HIP_SCRIPT_INSTALLER_BINARY;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 use crate::constants::GP_VPNC_SCRIPT_INSTALLER_BINARY;
-use crate::constants::{GP_AUTH_BINARY, GP_CLIENT_BINARY, GP_GUI_BINARY, GP_GUI_HELPER_BINARY, GP_SERVICE_BINARY};
+use crate::constants::{GP_AUTH_BINARY, GP_CLIENT_BINARY, GP_GUI_BINARY, GP_SERVICE_BINARY};
 
 pub fn gpclient() -> PathBuf {
   resolve("GP_CLIENT_BINARY", "gpclient", GP_CLIENT_BINARY)
@@ -69,8 +69,13 @@ pub fn gpgui_update_target() -> PathBuf {
   }
 }
 
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 pub fn gpgui_helper() -> PathBuf {
-  resolve("GP_GUI_HELPER_BINARY", "gpgui-helper", GP_GUI_HELPER_BINARY)
+  resolve(
+    "GP_GUI_HELPER_BINARY",
+    "gpgui-helper",
+    crate::constants::GP_GUI_HELPER_BINARY,
+  )
 }
 
 fn resolve(env_key: &str, binary_name: &str, default_path: &str) -> PathBuf {

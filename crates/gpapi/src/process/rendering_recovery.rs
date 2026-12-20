@@ -4,6 +4,13 @@ const DMABUF: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
 pub const MAIN_WEBVIEW_INITIALIZED: &str = "GP Connect main webview initialized";
 const GBM_DIAGNOSTIC: &[u8] = b"Failed to create GBM buffer";
 pub(crate) const AUTH_STDERR_PREFIX: &[u8] = b"gpauth stderr: ";
+const GDK_PREFIXES: &[&[u8]] = &[
+  b"Gdk-Message:",
+  b"(gpgui:",
+  b"(gpauth:",
+  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  b"(gpgui-helper:",
+];
 const DIAGNOSTIC: &[u8] = b"Error 71 (Protocol error) dispatching to Wayland display";
 
 #[derive(Debug, thiserror::Error)]
@@ -149,10 +156,7 @@ impl StderrDiagnostic {
     }
     let message = line.strip_suffix(b".").unwrap_or(line);
     if !self.overflow
-      && (line.starts_with(b"Gdk-Message:")
-        || line.starts_with(b"(gpgui:")
-        || line.starts_with(b"(gpauth:")
-        || line.starts_with(b"(gpgui-helper:"))
+      && GDK_PREFIXES.iter().any(|prefix| line.starts_with(prefix))
       && line.windows(b"Gdk-Message:".len()).any(|part| part == b"Gdk-Message:")
       && message.ends_with(DIAGNOSTIC)
     {
@@ -227,6 +231,7 @@ mod tests {
       "Gdk-Message:",
       "(gpauth:42): Gdk-Message:",
       "(gpgui:42): Gdk-Message:",
+      #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
       "(gpgui-helper:42): Gdk-Message:",
     ] {
       for punctuation in ["", "."] {

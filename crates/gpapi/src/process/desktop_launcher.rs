@@ -161,8 +161,7 @@ impl<'a> DesktopLauncher<'a> {
           }
           #[cfg(not(target_os = "linux"))]
           let mut unexpected = [0];
-          // Program resolution may launch the WebKit download helper. Keep it under
-          // the same cancellation, service ownership and recovery budget as gpgui.
+          // Keep program resolution and launch under the same cancellation and recovery budget.
           let outcome = {
             let attempt = async {
               #[cfg(target_os = "linux")]
@@ -180,9 +179,7 @@ impl<'a> DesktopLauncher<'a> {
               let launcher = GuiLauncher::new(self.version, Arc::new(credential), variant)
                 .envs(envs)
                 .mode(mode);
-              let program = launcher
-                .resolve_program(&cancellation, crate::gui::GuiTheme::System)
-                .await?;
+              let program = launcher.resolve_program(&cancellation).await?;
               #[cfg(target_os = "linux")]
               return launcher
                 .launch_with_switches(

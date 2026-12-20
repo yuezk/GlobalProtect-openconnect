@@ -1,6 +1,6 @@
 .build
 .git
 .vendor
-apps/gpgui-helper/node_modules
+**/node_modules
 target
 vendor.tar.xz

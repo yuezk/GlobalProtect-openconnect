@@ -75,30 +75,7 @@ verify_same_file \
 verify_same_file \
   "$GPGUI_APP_DIR/src-tauri/icons/icon.ico" \
   "$GP_DIR/apps/gpauth/icons/icon.ico"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/32x32.png" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/32x32.png"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/128x128.png" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/128x128.png"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/128x128@2x.png" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/128x128@2x.png"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/icon.png" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/icon.png"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/icon.svg" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/icon.svg"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/icon.icns" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/icon.icns"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/icon.ico" \
-  "$GP_DIR/apps/gpgui-helper/src-tauri/icons/icon.ico"
-verify_same_file \
-  "$GPGUI_APP_DIR/src-tauri/icons/icon-small.svg" \
-  "$GP_DIR/apps/gpgui-helper/src/assets/icon-small.svg"
+test -s "$GP_DIR/apps/gpgui-helper/icons/96x96.png"
 verify_contains \
   "$GPGUI_APP_DIR/gpgui.desktop.in" \
   "Exec=/usr/bin/gpclient launch-gui %u"

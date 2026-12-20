@@ -1,18 +1,17 @@
 use clap::Parser;
-use std::{io::Read, sync::Arc};
+use std::io::Read;
 
 use anyhow::{Context, bail};
 use gpapi::{
   clap::InfoLevelVerbosity,
   gui::{GuiTheme, GuiVariant, NATIVE_SHELL_SUPPORTED},
   service::transport::{MAX_CREDENTIAL_FRAME, SessionCredential},
-  utils::env_utils,
 };
 use log::info;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
-use crate::app::App;
+use crate::updater::{GuiUpdater, Installer};
 
 const VERSION: &str = concat!(
   env!("CARGO_PKG_VERSION"),
@@ -25,7 +24,6 @@ const VERSION: &str = concat!(
 #[derive(Parser)]
 #[command(version = VERSION)]
 struct Cli {
-  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
   #[arg(long, hide = true, conflicts_with = "service_credential_on_stdin")]
   xembed_tray: bool,
 
@@ -46,27 +44,18 @@ struct Cli {
 
 impl Cli {
   fn run(&self) -> anyhow::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
     if self.xembed_tray {
       return crate::xembed_tray::run();
     }
     let credential = self.read_credential()?;
-    let credential_lease = monitor_credential_lease().context("Failed to monitor service credential lifetime")?;
+    let lease = monitor_credential_lease().context("Failed to monitor service credential lifetime")?;
     anyhow::ensure!(
       self.gui_variant != GuiVariant::Nsh || NATIVE_SHELL_SUPPORTED,
       "Native Shell is unavailable for this platform"
     );
-    let app = App::new(
-      Arc::new(credential),
-      credential_lease,
-      &self.gui_version,
-      self.gui_variant,
-      self.theme,
-    );
-
-    env_utils::patch_gui_runtime_env(false);
-
-    app.run()
+    let installer = Installer::new(credential, lease.clone());
+    let updater = GuiUpdater::new(&self.gui_version, self.gui_variant, installer)?;
+    crate::app::run(updater, lease, self.theme)
   }
 
   fn read_credential(&self) -> anyhow::Result<SessionCredential> {

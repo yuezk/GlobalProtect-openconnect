@@ -6,29 +6,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
-[dependencies]
-gpapi = { path = "../../../crates/gpapi", features = ["tauri", "clap"] }
-tauri.workspace = true
-
-tokio.workspace = true
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+gpapi = { path = "../../crates/gpapi", features = ["clap"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync"] }
 anyhow.workspace = true
 log.workspace = true
 clap.workspace = true
 compile-time.workspace = true
 env_logger.workspace = true
+zeroize.workspace = true
 futures-util.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 tokio-tungstenite = "0.30"
 tempfile.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
-
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
 gtk = "0.18"
 serde_json.workspace = true
 
-[features]
-default = ["tauri/custom-protocol"]
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dev-dependencies]
+axum.workspace = true

@@ -246,7 +246,7 @@ Open the printed URL in a browser that can reach the remote host. After signing 
 
 - [Rust](https://www.rust-lang.org/tools/install) 1.91 or later
 - Build tools: `make`, `pkg-config`, `autoconf`, `automake`, `libtool`, `gettext`
-- Libraries: `gmp`, `gnutls`, `nettle`, `libxml2`, `zlib`, `lz4`, `p11-kit`, `libsecret`, and `webkit2gtk-4.1` for the embedded sign-in window and download helper. Native Shell also requires GTK 4.14 or later.
+- Libraries: `gmp`, `gnutls`, `nettle`, `libxml2`, `zlib`, `lz4`, `p11-kit`, and `libsecret`. The download helper and XEmbed tray use GTK 3. Embedded sign-in uses `webkit2gtk-4.1`. Native Shell also requires GTK 4.14 or later.
 - Polkit (`pkexec`) for privileged tunnel setup
 
 For BSD build requirements, see [Building from Source on FreeBSD and OpenBSD](docs/bsd-source-build.md).
@@ -264,7 +264,7 @@ sudo make install
 
 - `INCLUDE_GUI=1` – Download and install the matching desktop application bundle.
 - `BUILD_WEBVIEW_AUTH=0` – Disable embedded browser authentication in both `gpclient` and `gpauth`. External-browser and manual sign-in remain available.
-- `BUILD_GUI_HELPER=0` – Skip building the helper UI.
+- `BUILD_GUI_HELPER=0` – Skip the GTK 3 download helper and XEmbed tray. Pass this option to both `make build` and `make install`.
 
 ## NetworkManager Integration
 

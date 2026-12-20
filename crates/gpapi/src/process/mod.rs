@@ -12,7 +12,7 @@ mod command_traits;
 mod desktop_child;
 #[cfg(unix)]
 mod desktop_session_env;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 pub(crate) mod gui_helper_launcher;
 
 pub use command_traits::CommandExt;

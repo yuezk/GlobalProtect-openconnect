@@ -31,7 +31,6 @@ PKG = $(PKG_NAME)-$(VERSION)
 SERIES ?= $(shell lsb_release -cs)
 PUBLISH ?= 0
 
-# Indicates whether to build the GUI components
 BUILD_GUI_HELPER ?= 1
 
 # Build embedded webview authentication support into gpclient and gpauth
@@ -107,7 +106,7 @@ tarball: clean-tarball
 	fi
 
 	@echo "Creating tarball..."
-	tar --exclude .vendor --exclude target --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo
+	tar --exclude .vendor --exclude target --exclude node_modules --transform 's,^,${PKG}/,' -czf .build/tarball/${PKG}.tar.gz * .cargo
 
 download-gui:
 	rm -rf .build/gpgui
@@ -141,16 +140,16 @@ build-rs:
 
 	$(CARGO) build $(CARGO_BUILD_ARGS) $(AUTH_FEATURE_ARGS) -p gpclient -p gpservice -p gpauth
 
-	# Only build the GUI components if BUILD_GUI_HELPER is set to 1
-	if [ $(BUILD_GUI_HELPER) -eq 1 ]; then \
-		$(CARGO) build $(CARGO_BUILD_ARGS) -p gpgui-helper; \
-	fi
+ifneq ($(filter Linux FreeBSD OpenBSD,$(shell uname -s)),)
+ifeq ($(BUILD_GUI_HELPER),1)
+	$(CARGO) build $(CARGO_BUILD_ARGS) -p gpgui-helper
+endif
+endif
 
 clean:
 	$(CARGO) clean
 	rm -rf .build
 	rm -rf .vendor
-	rm -rf apps/gpgui-helper/node_modules
 
 ifeq ($(shell uname -s),Darwin)
 install: install-macos

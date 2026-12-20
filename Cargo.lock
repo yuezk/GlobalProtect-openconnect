@@ -2205,6 +2205,7 @@ name = "gpgui-helper"
 version = "3.8.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "compile-time",
  "env_logger",
@@ -2214,8 +2215,6 @@ dependencies = [
  "log",
  "reqwest",
  "serde_json",
- "tauri",
- "tauri-build",
  "tempfile",
  "tokio",
  "tokio-tungstenite 0.30.0",

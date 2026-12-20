@@ -1,7 +1,6 @@
 use std::{
   error::Error,
   fmt::{self, Display, Formatter},
-  sync::{Arc, RwLock},
   time::Duration,
 };
 
@@ -18,7 +17,6 @@ use gpapi::{
   utils::{checksum::verify_checksum, endpoint::ws_endpoint},
 };
 use log::{info, warn};
-use tauri::{Emitter, WebviewWindow};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::{
@@ -27,13 +25,7 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-use crate::downloader::{ChecksumFetcher, FileDownloader};
-
-#[cfg(not(debug_assertions))]
-const SNAPSHOT: &str = match option_env!("SNAPSHOT") {
-  Some(val) => val,
-  None => "false",
-};
+use crate::downloader::{download_file, fetch_checksum};
 
 #[cfg(target_env = "musl")]
 const GUI_LIBC_SUFFIX: &str = "-musl";
@@ -62,28 +54,6 @@ fn gui_asset_name_for(variant: gpapi::gui::GuiVariant, os: &str, arch: &str, lib
   Some(name)
 }
 
-pub struct ProgressNotifier {
-  win: WebviewWindow,
-}
-
-impl ProgressNotifier {
-  pub fn new(win: WebviewWindow) -> Self {
-    Self { win }
-  }
-
-  fn notify(&self, progress: Option<f64>) {
-    let _ = self.win.emit("app://update-progress", progress);
-  }
-
-  fn notify_error(&self) {
-    let _ = self.win.emit("app://update-error", ());
-  }
-
-  fn notify_done(&self) {
-    let _ = self.win.emit("app://update-done", ());
-  }
-}
-
 pub struct Installer {
   command_tx: mpsc::Sender<InstallCommand>,
 }
@@ -94,11 +64,9 @@ struct InstallCommand {
 }
 
 impl Installer {
-  pub fn new(credential: Arc<SessionCredential>, credential_lease: watch::Receiver<bool>) -> Self {
+  pub fn new(credential: SessionCredential, credential_lease: watch::Receiver<bool>) -> Self {
     let (command_tx, command_rx) = mpsc::channel(1);
-    tokio::spawn(async move {
-      run_installer(credential, credential_lease, command_rx).await;
-    });
+    tokio::spawn(run_installer(credential, credential_lease, command_rx));
     Self { command_tx }
   }
 
@@ -135,7 +103,7 @@ impl Display for TerminalConnectError {
 impl Error for TerminalConnectError {}
 
 async fn run_installer(
-  credential: Arc<SessionCredential>,
+  credential: SessionCredential,
   mut credential_lease: watch::Receiver<bool>,
   mut commands: mpsc::Receiver<InstallCommand>,
 ) {
@@ -368,139 +336,56 @@ async fn receive_binary(socket: &mut Socket) -> anyhow::Result<Vec<u8>> {
 }
 
 pub struct GuiUpdater {
-  version: String,
+  file_url: String,
   variant: gpapi::gui::GuiVariant,
-  notifier: Arc<ProgressNotifier>,
   installer: Installer,
-  in_progress: RwLock<bool>,
-  progress: Arc<RwLock<Option<f64>>>,
 }
 
 impl GuiUpdater {
-  pub fn new(
-    version: String,
-    notifier: ProgressNotifier,
-    installer: Installer,
-    variant: gpapi::gui::GuiVariant,
-  ) -> Self {
-    Self {
-      version,
-      variant,
-      notifier: Arc::new(notifier),
-      installer,
-      in_progress: Default::default(),
-      progress: Default::default(),
-    }
-  }
-
-  pub async fn update(&self) {
-    let Some(asset_name) = gui_asset_name(self.variant) else {
-      info!("GUI updates are not supported on this platform.");
-      return;
-    };
-    info!("Update GUI, version: {}", self.version);
-
-    #[cfg(debug_assertions)]
-    let release_tag = "snapshot";
-    #[cfg(not(debug_assertions))]
-    let release_tag = if SNAPSHOT == "true" {
+  pub fn new(version: &str, variant: gpapi::gui::GuiVariant, installer: Installer) -> anyhow::Result<Self> {
+    let asset_name = gui_asset_name(variant).context("GUI updates are not supported on this platform")?;
+    let release_tag = if cfg!(debug_assertions) || option_env!("SNAPSHOT") == Some("true") {
       String::from("snapshot")
     } else {
-      format!("v{}", self.version)
+      format!("v{version}")
     };
 
     let file_url =
       format!("https://github.com/yuezk/GlobalProtect-openconnect/releases/download/{release_tag}/{asset_name}");
-    let checksum_url = format!("{}.sha256", file_url);
+    Ok(Self {
+      file_url,
+      variant,
+      installer,
+    })
+  }
+
+  pub async fn update(&self, progress: watch::Sender<Option<f64>>) -> anyhow::Result<()> {
+    let file_url = &self.file_url;
+    let checksum_url = format!("{file_url}.sha256");
 
     info!("Downloading file: {}", file_url);
 
-    let dl = FileDownloader::new(&file_url);
-    let cf = ChecksumFetcher::new(&checksum_url);
-    let notifier = Arc::clone(&self.notifier);
-
-    let progress_ref = Arc::clone(&self.progress);
-    dl.on_progress(move |progress| {
-      // Save progress to shared state so that it can be notified to the UI when needed
-      if let Ok(mut guard) = progress_ref.try_write() {
-        *guard = progress;
-      }
-      notifier.notify(progress);
-    });
-
-    self.set_in_progress(true);
-    let res = tokio::try_join!(dl.download(), cf.fetch());
-
-    let (file, checksum) = match res {
-      Ok((file, checksum)) => (file, checksum),
-      Err(err) => {
-        warn!("Download error: {}", err);
-        self.notify_error();
-        return;
-      }
-    };
-
+    let client = gpapi::utils::request::client_builder().build()?;
+    let (file, checksum) = tokio::try_join!(
+      download_file(&client, file_url, progress),
+      fetch_checksum(&client, &checksum_url)
+    )
+    .context("Download failed")?;
     let path = file.into_temp_path();
     let file_path = path.to_string_lossy();
-
-    if let Err(err) = verify_checksum(&file_path, &checksum) {
-      warn!("Checksum error: {}", err);
-      self.notify_error();
-      return;
-    }
-
-    info!("Checksum success");
-
-    if let Err(err) = self.installer.install(&file_path, &checksum, self.variant).await {
-      warn!("Install error: {}", err);
-      self.notify_error();
-    } else {
-      info!("Install success");
-      self.notify_done();
-    }
-  }
-
-  pub fn is_in_progress(&self) -> bool {
-    if let Ok(guard) = self.in_progress.try_read() {
-      *guard
-    } else {
-      info!("Failed to acquire in_progress lock");
-      false
-    }
-  }
-
-  fn set_in_progress(&self, in_progress: bool) {
-    if let Ok(mut guard) = self.in_progress.try_write() {
-      *guard = in_progress;
-    } else {
-      info!("Failed to acquire in_progress lock");
-    }
-  }
-
-  fn notify_error(&self) {
-    self.set_in_progress(false);
-    self.notifier.notify_error();
-  }
-
-  fn notify_done(&self) {
-    self.set_in_progress(false);
-    self.notifier.notify_done();
-  }
-
-  pub fn notify_progress(&self) {
-    let progress = if let Ok(guard) = self.progress.try_read() {
-      *guard
-    } else {
-      info!("Failed to acquire progress lock");
-      None
-    };
-
-    self.notifier.notify(progress);
+    verify_checksum(&file_path, &checksum).context("Checksum verification failed")?;
+    self
+      .installer
+      .install(&file_path, &checksum, self.variant)
+      .await
+      .context("Install failed")
   }
 }
 
 #[cfg(test)]
 mod tests {
+  use std::sync::Arc;
+
   use gpapi::gui::GuiVariant;
   use gpapi::service::{
     transport::{ClientPrelude, NoiseResponder},
@@ -530,7 +415,6 @@ mod tests {
       gui_asset_name_for(GuiVariant::Tauri, "openbsd", "aarch64", ""),
       Some("gpgui_openbsd_arm64.bin.tar.xz".to_owned())
     );
-    assert_eq!(gui_asset_name_for(GuiVariant::Tauri, "macos", "aarch64", ""), None);
   }
 
   #[test]
@@ -543,9 +427,72 @@ mod tests {
       gui_asset_name_for(GuiVariant::Nsh, "linux", "aarch64", "-musl"),
       Some("gpgui-nsh_aarch64-musl.bin.tar.xz".into())
     );
-    for os in ["freebsd", "openbsd", "macos"] {
+    for os in ["freebsd", "openbsd"] {
       assert_eq!(gui_asset_name_for(GuiVariant::Nsh, os, "x86_64", ""), None);
     }
+  }
+
+  async fn local_update(checksum: String) -> (GuiUpdater, mpsc::Receiver<InstallCommand>) {
+    use axum::{Router, routing::get};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file_url = format!("http://{}/gui", listener.local_addr().unwrap());
+    let routes = Router::new()
+      .route("/gui", get(|| async { "archive" }))
+      .route("/gui.sha256", get(|| async move { checksum }));
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let (command_tx, commands) = mpsc::channel(1);
+    let updater = GuiUpdater {
+      file_url,
+      variant: GuiVariant::Tauri,
+      installer: Installer { command_tx },
+    };
+    (updater, commands)
+  }
+
+  #[tokio::test]
+  async fn verified_download_stays_available_until_the_installer_replies() {
+    let checksum = gpapi::utils::checksum::sha256_hex("archive");
+    let (updater, mut commands) = local_update(checksum.clone()).await;
+    let (progress, latest) = watch::channel(None);
+    let update = tokio::spawn(async move { updater.update(progress).await });
+    let command = commands.recv().await.expect("install request");
+    assert_eq!(*latest.borrow(), Some(100.));
+    assert_eq!(command.request.variant, GuiVariant::Tauri);
+    assert_eq!(command.request.checksum, checksum);
+    assert_eq!(std::fs::read(&command.request.path).unwrap(), b"archive");
+    command.reply.send(Ok(())).unwrap();
+    update.await.unwrap().unwrap();
+    assert!(!std::path::Path::new(&command.request.path).exists());
+  }
+
+  #[tokio::test]
+  async fn checksum_mismatch_never_reaches_the_installer() {
+    let (updater, mut commands) = local_update("wrong checksum".into()).await;
+    let (progress, _) = watch::channel(None);
+    tokio::select! {
+      result = updater.update(progress) => assert!(format!("{:#}", result.unwrap_err()).contains("Checksum mismatch")),
+      _ = commands.recv() => panic!("unverified download sent for installation"),
+    }
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  #[ignore = "requires a GTK display"]
+  async fn download_window_closes_after_successful_install() {
+    let (updater, mut commands) = local_update(gpapi::utils::checksum::sha256_hex("archive")).await;
+    let (lease, receiver) = watch::channel(true);
+    let install = tokio::spawn(async move {
+      let command = commands.recv().await.expect("install request");
+      command.reply.send(Ok(())).unwrap();
+    });
+    let timeout = tokio::spawn(async move {
+      tokio::time::sleep(Duration::from_secs(5)).await;
+      lease.send_replace(false);
+    });
+    crate::app::run(updater, receiver, gpapi::gui::GuiTheme::System).unwrap();
+    assert!(!timeout.is_finished(), "window stayed open after installation");
+    timeout.abort();
+    install.await.unwrap();
   }
 
   #[tokio::test]

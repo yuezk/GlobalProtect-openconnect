@@ -29,8 +29,6 @@ pub const GP_SERVICE_BINARY: &str = "/opt/homebrew/bin/gpservice";
 #[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "aarch64"))]
 pub const GP_GUI_BINARY: &str = "/opt/homebrew/bin/gpgui";
 #[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "aarch64"))]
-pub const GP_GUI_HELPER_BINARY: &str = "/opt/homebrew/bin/gpgui-helper";
-#[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "aarch64"))]
 pub const GP_AUTH_BINARY: &str = "/opt/homebrew/bin/gpauth";
 
 // Release binaries - macOS (Intel Homebrew)
@@ -40,8 +38,6 @@ pub const GP_CLIENT_BINARY: &str = "/usr/local/bin/gpclient";
 pub const GP_SERVICE_BINARY: &str = "/usr/local/bin/gpservice";
 #[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "x86_64"))]
 pub const GP_GUI_BINARY: &str = "/usr/local/bin/gpgui";
-#[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "x86_64"))]
-pub const GP_GUI_HELPER_BINARY: &str = "/usr/local/bin/gpgui-helper";
 #[cfg(all(not(debug_assertions), target_os = "macos", target_arch = "x86_64"))]
 pub const GP_AUTH_BINARY: &str = "/usr/local/bin/gpauth";
 
@@ -77,10 +73,7 @@ pub const GP_SERVICE_BINARY: &str = "/usr/bin/gpservice";
 pub const GP_GUI_BINARY: &str = "/usr/bin/gpgui";
 #[cfg(target_os = "linux")]
 pub const GP_DOWNLOADED_GUI_BINARY: &str = "/var/lib/gpclient/gpgui";
-#[cfg(all(
-  not(debug_assertions),
-  not(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))
-))]
+#[cfg(all(not(debug_assertions), target_os = "linux"))]
 pub const GP_GUI_HELPER_BINARY: &str = "/usr/bin/gpgui-helper";
 #[cfg(all(
   not(debug_assertions),
@@ -95,7 +88,10 @@ pub const GP_CLIENT_BINARY: &str = env!("GP_CLIENT_BINARY");
 pub const GP_SERVICE_BINARY: &str = env!("GP_SERVICE_BINARY");
 #[cfg(debug_assertions)]
 pub const GP_GUI_BINARY: &str = env!("GP_GUI_BINARY");
-#[cfg(debug_assertions)]
+#[cfg(all(
+  debug_assertions,
+  any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")
+))]
 pub const GP_GUI_HELPER_BINARY: &str = env!("GP_GUI_HELPER_BINARY");
 #[cfg(debug_assertions)]
 pub const GP_AUTH_BINARY: &str = env!("GP_AUTH_BINARY");

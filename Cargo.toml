@@ -6,7 +6,7 @@ members = [
   "apps/gpclient",
   "apps/gpservice",
   "apps/gpauth",
-  "apps/gpgui-helper/src-tauri",
+  "apps/gpgui-helper",
 ]
 
 [workspace.package]
