@@ -29,8 +29,8 @@
         cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
         pname = "globalprotect-openconnect";
         version = cargoToml.workspace.package.version;
-        releaseTag = "v3.7.1";
-        releaseVersion = "3.7.1";
+        releaseTag = "v3.8.0";
+        releaseVersion = "3.8.0";
 
         toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
 
@@ -55,8 +55,8 @@
         cpu = pkgs.stdenv.hostPlatform.parsed.cpu.name;
 
         gpguiHashes = {
-          x86_64 = "sha256-mY5w91CZp1W70Pjd8lRtxMuON3b6PRLcmWuE4AMd4/s=";
-          aarch64 = "sha256-Xm6QzVFsFJ3JlrHPCiBlJMgpD/5xZT65q/qZVajw4bQ=";
+          x86_64 = "sha256-4HsgBYm/Jbdo2xN3iVuOFqMo8qAnrqMa+EHjZxBFdlg=";
+          aarch64 = "sha256-dQLWlgRiyhlza8zCWLblJF+2IhTK+FDi+whMGNHLaw4=";
         };
 
         gpguiArchive = pkgs.fetchurl {
@@ -70,8 +70,8 @@
         };
 
         nshHashes = {
-          x86_64 = "sha256-qqOtWnR20tDu0n4wRmsxPqjOVR+o8gf8fGWSwZXg/So=";
-          aarch64 = "sha256-GnVauyUobwocDb6LOzdLDeurttpVB6axHracYorTk+Q=";
+          x86_64 = "sha256-YUcUyxsiwO7NTKD/aC5dBTIE2MbaOQf8pw3TrJrPbL8=";
+          aarch64 = "sha256-IqYYUojrx4ImUrHSfhS+4q1u6GZ31Xka4V3932DjXss=";
         };
 
         nshArchive = pkgs.fetchurl {
@@ -94,8 +94,8 @@
           '';
 
         binaryHashes = {
-          x86_64 = "sha256-hP6xdkjblFDqfkHgl8u34vo75Vd0vv7L1Ua+hpqJBC4=";
-          aarch64 = "sha256-czpKkEs0DPQeghSyCaZ6xayRpLBPcWxAicay4qU8PdE=";
+          x86_64 = "sha256-NNTZbZNvjWzu9AfDs01SQB23qBGQeFoQg/szTVY/kRo=";
+          aarch64 = "sha256-hMa6tIzp6ZbDtHdfHZRpJ3yzftAG0MaIeMtRDYshS6Q=";
         };
 
         binaryArchive = pkgs.fetchurl {
