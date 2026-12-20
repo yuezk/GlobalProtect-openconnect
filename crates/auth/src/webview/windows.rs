@@ -12,7 +12,7 @@ use super::{
   webview_auth::{GetHeader, PlatformWebviewExt},
 };
 use anyhow::{Context, bail};
-use gpapi::auth::SamlAuthData;
+use gpapi::{auth::SamlAuthData, gui::DesktopActivation};
 use tauri::{
   AppHandle, LogicalPosition, Webview, WebviewBuilder, WebviewUrl, Window, WindowBuilder, webview::PlatformWebview,
 };
@@ -51,7 +51,7 @@ impl AuthWindow {
 }
 
 impl gpapi::utils::window::WindowExt for AuthWindow {
-  fn raise(&self) -> anyhow::Result<()> {
+  fn raise(&self, _: Option<DesktopActivation>) -> anyhow::Result<()> {
     self.window.show()?;
     self.window.set_focus()?;
     self.webview.set_focus()?;

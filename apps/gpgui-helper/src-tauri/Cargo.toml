@@ -26,5 +26,9 @@ tokio-tungstenite = "0.30"
 tempfile.workspace = true
 reqwest = { workspace = true, features = ["stream"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+gtk = "0.18"
+serde_json.workspace = true
+
 [features]
 default = ["tauri/custom-protocol"]

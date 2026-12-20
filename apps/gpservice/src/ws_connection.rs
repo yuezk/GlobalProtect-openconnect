@@ -690,10 +690,12 @@ mod tests {
   use futures::{SinkExt, StreamExt};
   use gpapi::{
     service::{
+      event::WsEvent,
       request::{UpdateGuiRequest, UpdateLogLevelRequest, WsRequest},
       transport::{ClientMessage, ClientPrelude, NoiseInitiator, ServerMessage, ServerPrelude, ServiceResult},
       vpn_state::VpnState,
     },
+    session::desktop::tunnel::{TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport},
     utils::redact::Redaction,
   };
   use tokio::sync::watch;
@@ -704,8 +706,31 @@ mod tests {
     request_dispatcher::RequestDispatcher, routes, session_registry::SessionRegistry, ws_server::WsServerContext,
   };
 
+  fn large_tunnel() -> TunnelState {
+    let mut configuration = TunnelConfiguration::default();
+    configuration.included_routes.items = (0..5000).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
+    configuration.included_routes.total_count = 5000;
+    TunnelState {
+      tunnel_id: Uuid::new_v4(),
+      sequence: 1,
+      phase: TunnelPhase::Connected,
+      configuration_revision: 1,
+      configuration: Some(configuration),
+      transport: TunnelTransport::IpsecEsp,
+      elapsed_ms: 0,
+    }
+  }
+
+  fn assert_trimmed(state: TunnelState) {
+    let config = state.configuration.unwrap();
+    assert!(config.truncated && config.included_routes.truncated);
+    assert_eq!(config.included_routes.total_count, 5000);
+    assert!(!config.included_routes.items.is_empty());
+    assert!(config.included_routes.items.len() < 5000);
+  }
+
   #[tokio::test]
-  async fn authenticates_attaches_and_replies_to_a_request() {
+  async fn oversized_tunnel_updates_keep_the_authenticated_connection_usable() {
     let registry = Arc::new(SessionRegistry::for_tests(Uuid::new_v4()));
     let credential = registry.issue(env!("CARGO_PKG_VERSION"), None).unwrap();
     let dispatcher = Arc::new(RequestDispatcher::new(
@@ -722,6 +747,8 @@ mod tests {
       dispatcher,
       &state_rx,
     ));
+    context.send_event(WsEvent::TunnelState(Some(large_tunnel()))).await;
+    let events = context.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -764,7 +791,42 @@ mod tests {
     let attached = noise
       .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
       .unwrap();
-    assert!(matches!(attached, ServerMessage::Attached { .. }));
+    let ServerMessage::Attached { snapshot, .. } = attached else {
+      panic!("expected initial snapshot");
+    };
+    assert_trimmed(snapshot.tunnel_state.unwrap());
+    events.send_event(WsEvent::TunnelState(Some(large_tunnel()))).await;
+    let update = noise
+      .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
+      .unwrap();
+    let ServerMessage::Event {
+      event: WsEvent::TunnelState(Some(state)),
+      revision,
+      ..
+    } = update
+    else {
+      panic!("expected tunnel update");
+    };
+    assert_trimmed(state);
+    let resync = ClientMessage::Resync {
+      last_event_revision: revision,
+    };
+    socket
+      .send(ClientFrame::Binary(noise.encrypt(&resync).unwrap().into()))
+      .await
+      .unwrap();
+    let reply = noise
+      .decrypt::<ServerMessage>(&receive_client_binary(&mut socket).await)
+      .unwrap();
+    let ServerMessage::Snapshot {
+      snapshot,
+      current_revision,
+    } = reply
+    else {
+      panic!("expected resync snapshot");
+    };
+    assert_eq!(current_revision, revision);
+    assert_trimmed(snapshot.tunnel_state.unwrap());
 
     let request_id = Uuid::new_v4();
     let request = ClientMessage::Request {

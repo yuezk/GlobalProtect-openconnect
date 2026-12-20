@@ -241,7 +241,7 @@ fn observed_network(
   config: openconnect::tunnel::Configuration,
 ) -> anyhow::Result<gpapi::session::desktop::tunnel::NegotiatedNetwork> {
   ensure!(
-    !config.truncated && !config.dns.truncated && !config.search_domains.truncated,
+    !config.addresses_truncated && !config.dns.truncated && !config.search_domains.truncated,
     "VPN configuration is truncated"
   );
   Ok(gpapi::session::desktop::tunnel::NegotiatedNetwork {

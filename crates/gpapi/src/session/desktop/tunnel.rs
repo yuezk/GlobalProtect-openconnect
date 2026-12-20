@@ -5,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use uuid::Uuid;
 
-pub const MAX_CONFIGURATION_BYTES: usize = 16 * 1024;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub enum TunnelPhase {
@@ -90,7 +88,14 @@ impl TunnelConfiguration {
   /// truncation flags preserve the distinction between absent and omitted data.
   /// Returns false if even the fixed JSON shape cannot fit the supplied budget.
   pub fn limit_encoded_size(&mut self, limit: usize) -> bool {
-    while serde_json::to_vec(self).expect("configuration is serializable").len() > limit {
+    loop {
+      let size = serde_json::to_vec(self).expect("configuration is serializable").len();
+      if size <= limit {
+        return true;
+      }
+      let excess = size - limit;
+      // Each flag changing from JSON false to true saves one byte.
+      let mut removed = usize::from(!self.truncated);
       self.truncated = true;
       let lists = [
         &mut self.excluded_routes,
@@ -100,8 +105,16 @@ impl TunnelConfiguration {
         &mut self.dns,
       ];
       if let Some(list) = lists.into_iter().find(|list| !list.items.is_empty()) {
-        list.items.pop();
+        // Measure only the removed suffix, then verify the whole payload once.
+        removed += usize::from(!list.truncated);
         list.truncated = true;
+        while let Some(item) = list.items.pop() {
+          removed += serde_json::to_vec(&item).expect("string is serializable").len();
+          removed += usize::from(!list.items.is_empty());
+          if removed >= excess {
+            break;
+          }
+        }
         continue;
       }
       let mut scalars = vec![&mut self.interface, &mut self.server_ip];
@@ -129,7 +142,6 @@ impl TunnelConfiguration {
         _ => return serde_json::to_vec(self).expect("configuration is serializable").len() <= limit,
       }
     }
-    true
   }
 }
 
@@ -314,6 +326,24 @@ mod optional_decimal {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn trimming_retains_the_largest_route_prefix_that_fits() {
+    let mut configuration = TunnelConfiguration::default();
+    configuration.included_routes.items = vec![r#"a"b"#.into(); 1000];
+    configuration.included_routes.total_count = 1000;
+    configuration.excluded_routes.items = vec!["10.0.0.0/8".into()];
+    configuration.excluded_routes.total_count = 1;
+    let mut expected = configuration.clone();
+    expected.truncated = true;
+    expected.excluded_routes.items.clear();
+    expected.excluded_routes.truncated = true;
+    expected.included_routes.items.truncate(450);
+    expected.included_routes.truncated = true;
+    let limit = serde_json::to_vec(&expected).unwrap().len();
+    assert!(configuration.limit_encoded_size(limit));
+    assert_eq!(configuration, expected);
+  }
 
   #[test]
   fn counters_above_javascript_precision_round_trip_as_decimal_strings() {

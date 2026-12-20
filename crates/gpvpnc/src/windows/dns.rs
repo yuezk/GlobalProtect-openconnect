@@ -19,9 +19,49 @@ struct Snapshot {
   domain: String,
   search: String,
 }
+struct AdapterServers {
+  ipv6: bool,
+  addresses: String,
+}
+
+impl AdapterServers {
+  fn capture(guid: GUID, ipv6: bool) -> io::Result<Self> {
+    // Save the static override only. Restoring an effective DHCP resolver as a
+    // static address would leave the adapter in manual mode after disconnect.
+    let service = if ipv6 { "Tcpip6" } else { "Tcpip" };
+    let id = uuid::Uuid::from_fields(guid.data1, guid.data2, guid.data3, &guid.data4);
+    let path = format!(
+      r"SYSTEM\CurrentControlSet\Services\{service}\Parameters\Interfaces\{}",
+      id.braced()
+    );
+    let addresses = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+      .open_subkey(path)
+      .and_then(|key| key.get_value("NameServer"));
+    let addresses = match addresses {
+      Ok(value) => value,
+      Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+      Err(error) => return Err(error),
+    };
+    Ok(Self { ipv6, addresses })
+  }
+
+  fn write(&self, guid: GUID) -> io::Result<()> {
+    let mut servers = wide(&self.addresses);
+    let family = if self.ipv6 { DNS_SETTING_IPV6 } else { 0 };
+    let settings = DNS_INTERFACE_SETTINGS {
+      Version: DNS_INTERFACE_SETTINGS_VERSION1,
+      Flags: (DNS_SETTING_NAMESERVER | family) as u64,
+      NameServer: servers.as_mut_ptr(),
+      ..Default::default()
+    };
+    check(unsafe { SetInterfaceDnsSettings(guid, &settings) })
+  }
+}
+
 pub(super) struct Installed {
   guid: GUID,
   snapshot: Option<Snapshot>,
+  previous_servers: Vec<AdapterServers>,
   tag: Option<String>,
   tunnel: Option<SystemTunnel>,
 }
@@ -86,6 +126,7 @@ impl Installed {
     let mut installed = Self {
       guid,
       snapshot: Some(Snapshot::capture(guid)?),
+      previous_servers: Vec::new(),
       tag: None,
       tunnel: tunnel.cloned(),
     };
@@ -94,9 +135,28 @@ impl Installed {
       search: configuration.domains.join(","),
     }
     .write(guid)?;
-    // NRPT selects both IPv4 and IPv6 VPN resolvers. Split namespaces leave
-    // unrelated DNS on the physical network; "." covers full-tunnel DNS.
-    // Existing static/DHCP adapter nameserver configuration stays untouched.
+    // With no split namespaces the VPN resolvers also belong on the adapter.
+    // Windows may accept the local NRPT rule without making it effective.
+    if configuration.split_dns.is_empty() {
+      for ipv6 in [false, true] {
+        let servers: Vec<_> = configuration
+          .servers
+          .iter()
+          .filter(|ip| ip.is_ipv6() == ipv6)
+          .map(ToString::to_string)
+          .collect();
+        if servers.is_empty() {
+          continue;
+        }
+        let previous = AdapterServers::capture(guid, ipv6)?;
+        AdapterServers {
+          ipv6,
+          addresses: servers.join(","),
+        }
+        .write(guid)?;
+        installed.previous_servers.push(previous);
+      }
+    }
     if !configuration.servers.is_empty() {
       let namespaces: Vec<String> = if configuration.split_dns.is_empty() {
         vec![".".into()]
@@ -125,6 +185,12 @@ impl Installed {
       if let Err(error) = policy(self.tunnel.as_ref(), json!({"operation":"remove", "tag":tag})) {
         log::warn!("Could not remove VPN DNS policy: {error}");
         failure = Some(error);
+      }
+    }
+    for previous in self.previous_servers.drain(..) {
+      if let Err(error) = previous.write(self.guid) {
+        log::warn!("Could not restore VPN adapter DNS servers: {error}");
+        failure.get_or_insert(error);
       }
     }
     if let Some(snapshot) = self.snapshot.take() {
