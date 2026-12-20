@@ -41,9 +41,9 @@ impl DesktopChild {
   pub(super) fn spawn(
     command: &Command,
     bootstrap: AuthBootstrap,
-    input: &ChildInput<'_>,
+    input: ChildInput,
     control: &dyn CollectionControl,
-  ) -> io::Result<(Self, File, File, Option<File>)> {
+  ) -> io::Result<(Self, File, File)> {
     let desktop = desktop_token()?;
     let program = Path::new(command.get_program());
     if !program.is_absolute() {
@@ -70,25 +70,21 @@ impl DesktopChild {
     let (stdout, child_out) = pipe(false)?;
     let (stderr, child_err) = pipe(false)?;
     let mut console = None;
-    let (child_in, input_pipe) = match input {
+    let child_in = match input {
       ChildInput::Terminal => {
         let terminal = console_input::terminal_input()?;
         if console_input::is_console(&terminal) {
           let (writer, reader) = pipe(true)?;
           console = Some((terminal, File::from(writer)));
-          (reader, None)
+          reader
         } else {
-          (terminal, None)
+          terminal
         }
       }
       ChildInput::Null => {
         let (writer, reader) = pipe(true)?;
         drop(writer);
-        (reader, None)
-      }
-      ChildInput::Frame(_) => {
-        let (writer, reader) = pipe(true)?;
-        (reader, Some(File::from(writer)))
+        reader
       }
     };
     let startup = STARTUPINFOW {
@@ -129,7 +125,7 @@ impl DesktopChild {
     child.console_input = console
       .map(|(terminal, writer)| ConsoleInput::start(terminal, writer))
       .transpose()?;
-    Ok((child, File::from(stdout), File::from(stderr), input_pipe))
+    Ok((child, File::from(stdout), File::from(stderr)))
   }
 
   pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {

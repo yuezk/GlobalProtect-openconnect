@@ -15,12 +15,9 @@ use std::{
 };
 use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
-pub(crate) enum ChildInput<'a> {
+pub(crate) enum ChildInput {
   Null,
   Terminal,
-  // Preserve the borrowed input type shared by callers without a Windows launcher.
-  #[allow(dead_code)]
-  Frame(&'a [u8]),
 }
 
 #[derive(Debug)]
@@ -47,23 +44,17 @@ pub(crate) fn run_observed(
   output_limit: Option<usize>,
   observer: &mut dyn FnMut(&[u8]),
   stderr_sink: &mut dyn Write,
-  stdin: ChildInput<'_>,
+  stdin: ChildInput,
   windows_cli_auth: bool,
 ) -> io::Result<ObservedOutput> {
   control.check()?;
   let bootstrap = windows_cli_auth.then(|| AuthBootstrap::prepare(&command)).transpose()?;
-  let (mut child, mut stdout, mut stderr, input) = match bootstrap {
+  let (mut child, mut stdout, mut stderr) = match bootstrap {
     Some(bootstrap) if crate::windows::is_elevated()? => {
-      let (child, stdout, stderr, input) = DesktopChild::spawn(&command, bootstrap, &stdin, control)?;
-      (ControlledChild::Desktop(child), Some(stdout), stderr, input)
+      let (child, stdout, stderr) = DesktopChild::spawn(&command, bootstrap, stdin, control)?;
+      (ControlledChild::Desktop(child), Some(stdout), stderr)
     }
-    bootstrap => spawn_command(command, &stdin, output_limit, bootstrap, control)?,
-  };
-  let input = if let (ChildInput::Frame(frame), Some(mut pipe)) = (stdin, input) {
-    let frame = frame.to_vec();
-    Some(thread::spawn(move || pipe.write_all(&frame)))
-  } else {
-    None
+    bootstrap => spawn_command(command, stdin, output_limit, bootstrap, control)?,
   };
   let mut output = Vec::new();
   let mut buffer = [0u8; 8192];
@@ -107,9 +98,6 @@ pub(crate) fn run_observed(
         observer(&buffer[..length]);
         stderr_sink.write_all(&buffer[..length])?;
       }
-      if let Some(result) = input.and_then(|worker| worker.join().ok()) {
-        result?;
-      }
       return Ok(ObservedOutput {
         output: Output {
           status,
@@ -124,11 +112,11 @@ pub(crate) fn run_observed(
 
 fn spawn_command(
   command: Command,
-  stdin: &ChildInput<'_>,
+  stdin: ChildInput,
   output_limit: Option<usize>,
   bootstrap: Option<AuthBootstrap>,
   control: &dyn CollectionControl,
-) -> io::Result<(ControlledChild, Option<File>, File, Option<File>)> {
+) -> io::Result<(ControlledChild, Option<File>, File)> {
   let mut command = match &bootstrap {
     Some(bootstrap) => bootstrap.command(&command),
     None => command,
@@ -154,7 +142,6 @@ fn spawn_command(
     ChildInput::Terminal if terminal.is_none() => Stdio::inherit(),
     ChildInput::Terminal => Stdio::piped(),
     ChildInput::Null => Stdio::null(),
-    ChildInput::Frame(_) => Stdio::piped(),
   });
   let mut child = StandardChild {
     child: command.spawn()?,
@@ -169,11 +156,11 @@ fn spawn_command(
     .take()
     .map(|pipe| File::from(OwnedHandle::from(pipe)));
   let stderr = File::from(OwnedHandle::from(child.child.stderr.take().expect("piped stderr")));
-  let mut input = child.child.stdin.take().map(|pipe| File::from(OwnedHandle::from(pipe)));
   if let Some(terminal) = terminal {
-    child.console_input = Some(ConsoleInput::start(terminal, input.take().expect("piped stdin"))?);
+    let input = File::from(OwnedHandle::from(child.child.stdin.take().expect("piped stdin")));
+    child.console_input = Some(ConsoleInput::start(terminal, input)?);
   }
-  Ok((ControlledChild::Standard(child), stdout, stderr, input))
+  Ok((ControlledChild::Standard(child), stdout, stderr))
 }
 
 fn read_available(pipe: &mut (impl Read + AsRawHandle), buffer: &mut [u8]) -> io::Result<usize> {
