@@ -22,4 +22,4 @@ gtk = "0.18"
 serde_json.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dev-dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { workspace = true, features = ["io-util", "net"] }

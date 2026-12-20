@@ -293,7 +293,10 @@ mod tests {
     vpn_env::{HostInfo, VpnEnv},
     vpn_state::VpnState,
   };
-  use tokio::net::TcpListener;
+  use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::TcpListener,
+  };
 
   use super::*;
 
@@ -333,14 +336,27 @@ mod tests {
   }
 
   async fn local_update(checksum: String) -> (GuiUpdater, mpsc::Receiver<InstallCommand>) {
-    use axum::{Router, routing::get};
-
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let file_url = format!("http://{}/gui", listener.local_addr().unwrap());
-    let routes = Router::new()
-      .route("/gui", get(|| async { "archive" }))
-      .route("/gui.sha256", get(|| async move { checksum }));
-    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    tokio::spawn(async move {
+      // The archive and checksum requests can arrive in either order.
+      for _ in 0..2 {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut lines = BufReader::new(&mut stream).lines();
+        let request = lines.next_line().await.unwrap().unwrap();
+        let body = match request.split_whitespace().nth(1) {
+          Some("/gui") => "archive",
+          Some("/gui.sha256") => checksum.as_str(),
+          _ => panic!("unexpected request: {request}"),
+        };
+        while lines.next_line().await.unwrap().is_some_and(|line| !line.is_empty()) {}
+        let response = format!(
+          "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+          body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+      }
+    });
     let (command_tx, commands) = mpsc::channel(1);
     let updater = GuiUpdater {
       file_url,
