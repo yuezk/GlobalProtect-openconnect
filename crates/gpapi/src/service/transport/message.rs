@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::hip::HipApprovalStatus;
 use crate::service::{event::WsEvent, request::WsRequest, vpn_env::VpnEnv, vpnc_script::VpncScriptMetadata};
+use crate::{gui::DesktopActivation, hip::HipApprovalStatus};
 
 use super::{MAX_PLAINTEXT, MAX_SERVICE_MESSAGE, ServiceErrorCode, TransportError};
 
@@ -32,6 +32,8 @@ pub enum ServerMessage {
   Event {
     revision: u64,
     event: WsEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activation: Option<DesktopActivation>,
   },
   Snapshot {
     current_revision: u64,
@@ -148,6 +150,34 @@ mod tests {
   use super::*;
 
   #[test]
+  fn gui_activation_decodes_legacy_events_and_preserves_the_launch_context() {
+    let legacy = br#"{"type":"event","data":{"revision":7,"event":"ActiveGui"}}"#;
+    let message: ServerMessage = decode(legacy).unwrap();
+    assert!(matches!(
+      message,
+      ServerMessage::Event {
+        event: WsEvent::ActiveGui,
+        activation: None,
+        ..
+      }
+    ));
+    assert_eq!(encode(&message).unwrap(), legacy);
+
+    let updated = br#"{"type":"event","data":{"revision":8,"event":"ActiveGui","activation":{"startupId":"launcher_TIME1234","waylandToken":"token"}}}"#;
+    let message: ServerMessage = decode(updated).unwrap();
+    let ServerMessage::Event {
+      event: WsEvent::ActiveGui,
+      activation: Some(activation),
+      ..
+    } = message
+    else {
+      panic!("expected the activation context");
+    };
+    assert_eq!(activation.x11_timestamp(), Some(1234));
+    assert_eq!(activation.wayland_token(), Some("token"));
+  }
+
+  #[test]
   fn rejects_oversized_messages() {
     assert!(encode(&"x".repeat(MAX_PLAINTEXT)).is_err());
     assert!(decode::<String>(&vec![b'x'; MAX_PLAINTEXT + 1]).is_err());
@@ -200,27 +230,17 @@ mod tests {
   }
 
   #[test]
-  fn full_configuration_and_large_metadata_fit_complete_snapshot_envelopes_at_the_budget() {
+  fn snapshot_envelopes_enforce_the_exact_transport_limit() {
     use crate::{
       service::{
         vpn_env::HostInfo,
         vpn_state::{ConnectedInfo, VpnState},
       },
-      session::desktop::tunnel::{
-        MAX_CONFIGURATION_BYTES, TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport,
-      },
+      session::desktop::tunnel::{TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport},
     };
     let mut configuration = TunnelConfiguration::default();
-    configuration.included_routes.items = vec!["r".repeat(1024); 15];
-    configuration.included_routes.items.push(String::new());
-    configuration.included_routes.total_count = 16;
-    let padding = MAX_CONFIGURATION_BYTES - serde_json::to_vec(&configuration).unwrap().len();
-    assert!(padding <= 1024);
-    *configuration.included_routes.items.last_mut().unwrap() = "r".repeat(padding);
-    assert_eq!(
-      serde_json::to_vec(&configuration).unwrap().len(),
-      MAX_CONFIGURATION_BYTES
-    );
+    configuration.included_routes.items = vec!["r".repeat(1024); 20];
+    configuration.included_routes.total_count = 20;
     let gateway = Gateway::new("Gateway".repeat(20), "vpn.example.com".into());
     let info = ConnectInfo::new("portal.example.com".into(), gateway.clone(), vec![gateway; 32]);
     let snapshot = VpnEnv {

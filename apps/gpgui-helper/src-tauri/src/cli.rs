@@ -25,6 +25,10 @@ const VERSION: &str = concat!(
 #[derive(Parser)]
 #[command(version = VERSION)]
 struct Cli {
+  #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+  #[arg(long, hide = true, conflicts_with = "service_credential_on_stdin")]
+  xembed_tray: bool,
+
   #[arg(long, help = "Read the service credential from stdin")]
   service_credential_on_stdin: bool,
 
@@ -42,6 +46,10 @@ struct Cli {
 
 impl Cli {
   fn run(&self) -> anyhow::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+    if self.xembed_tray {
+      return crate::xembed_tray::run();
+    }
     let credential = self.read_credential()?;
     let credential_lease = monitor_credential_lease().context("Failed to monitor service credential lifetime")?;
     anyhow::ensure!(

@@ -1,8 +1,6 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use gpapi::session::desktop::tunnel::{
-  MAX_CONFIGURATION_BYTES, TunnelAddress, TunnelConfiguration, TunnelList, TunnelState,
-};
+use gpapi::session::desktop::tunnel::{TunnelAddress, TunnelConfiguration, TunnelList, TunnelState};
 use log::{debug, info};
 use openconnect::tunnel::{Configuration, NativeList};
 
@@ -29,7 +27,7 @@ pub(crate) fn normalize(configuration: Configuration) -> TunnelConfiguration {
       prefix_length,
     }
   });
-  let mut configuration = TunnelConfiguration {
+  TunnelConfiguration {
     interface: configuration.interface,
     ipv4,
     ipv6,
@@ -41,9 +39,7 @@ pub(crate) fn normalize(configuration: Configuration) -> TunnelConfiguration {
     excluded_routes: list(configuration.excluded_routes),
     mtu: configuration.mtu,
     truncated: configuration.truncated,
-  };
-  assert!(configuration.limit_encoded_size(MAX_CONFIGURATION_BYTES));
-  configuration
+  }
 }
 
 fn list(list: NativeList) -> TunnelList {
@@ -195,21 +191,18 @@ mod tests {
   }
 
   #[test]
-  fn escaped_route_lists_fit_the_contract_budget_without_claiming_completeness() {
-    let routes = NativeList {
-      items: vec!["\u{1}".repeat(1024); 16],
-      total_count: 20,
-      truncated: true,
-    };
+  fn normalization_preserves_routes_larger_than_a_service_message() {
+    let items: Vec<_> = (0..5000).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
     let configuration = normalize(Configuration {
-      included_routes: routes,
+      included_routes: NativeList {
+        total_count: items.len() as u32,
+        items: items.clone(),
+        truncated: false,
+      },
       ..Default::default()
     });
-    assert!(serde_json::to_vec(&configuration).unwrap().len() <= MAX_CONFIGURATION_BYTES);
-    assert_eq!(configuration.included_routes.total_count, 20);
-    assert!(configuration.included_routes.truncated);
-    assert!(configuration.truncated);
-    assert!(configuration.included_routes.items.len() < 16);
+    assert_eq!(configuration.included_routes.items, items);
+    assert!(!configuration.truncated);
   }
 
   #[test]

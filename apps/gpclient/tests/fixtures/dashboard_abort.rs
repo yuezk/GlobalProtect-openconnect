@@ -7,10 +7,11 @@ use std::{fs::{File, OpenOptions}, io::{Read, Write}, os::fd::{AsRawFd, FromRawF
 fn main() {
   let tty = OpenOptions::new().read(true).write(true).open("/dev/tty").unwrap();
   let error = Arc::new(unsafe { File::from_raw_fd(nix::libc::fcntl(2, nix::libc::F_DUPFD_CLOEXEC, 3)) });
-  let input_flags = nix::fcntl::FdFlag::from_bits_truncate(unsafe { nix::libc::fcntl(0, nix::libc::F_GETFD) });
+  let input_flags = unsafe { nix::libc::fcntl(0, nix::libc::F_GETFD) };
+  assert!(input_flags >= 0);
   let previous = std::panic::take_hook();
   std::panic::set_hook(Box::new(move |panic| {
-    assert_eq!(unsafe { nix::libc::fcntl(0, nix::libc::F_GETFD) }, input_flags.bits());
+    assert_eq!(unsafe { nix::libc::fcntl(0, nix::libc::F_GETFD) }, input_flags);
     previous(panic);
     eprintln!("ABORT_HOOK_RESTORED");
     let mut acknowledgement = String::new();
@@ -18,7 +19,7 @@ fn main() {
   }));
   let restore = restoration::TerminalRestoration::install(tty.try_clone().unwrap(), error.clone(), None, input_flags).unwrap();
   restore.arm();
-  unsafe { nix::libc::fcntl(0, nix::libc::F_SETFD, input_flags.bits() | nix::libc::FD_CLOEXEC); }
+  unsafe { assert_eq!(nix::libc::fcntl(0, nix::libc::F_SETFD, input_flags | nix::libc::FD_CLOEXEC), 0); }
   let mut termios = std::mem::MaybeUninit::uninit();
   unsafe {
     assert_eq!(nix::libc::tcgetattr(tty.as_raw_fd(), termios.as_mut_ptr()), 0);

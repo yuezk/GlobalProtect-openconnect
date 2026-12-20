@@ -14,12 +14,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{process::gui_helper_launcher::GuiHelperLauncher, service::transport::SessionCredential};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuiLaunchMode {
+  Manual,
+  Autostart,
+  Minimized,
+  InterfaceSwitch,
+}
+
 pub struct GuiLauncher<'a> {
   version: &'a str,
   variant: crate::gui::GuiVariant,
   programs: Vec<PathBuf>,
   credential: Arc<SessionCredential>,
-  minimized: bool,
+  mode: GuiLaunchMode,
   envs: Option<HashMap<String, String>>,
 }
 
@@ -38,7 +46,7 @@ impl<'a> GuiLauncher<'a> {
       variant,
       programs,
       credential,
-      minimized: false,
+      mode: GuiLaunchMode::Manual,
       envs: None,
     }
   }
@@ -48,8 +56,8 @@ impl<'a> GuiLauncher<'a> {
     self
   }
 
-  pub fn minimized(mut self, minimized: bool) -> Self {
-    self.minimized = minimized;
+  pub fn mode(mut self, mode: GuiLaunchMode) -> Self {
+    self.mode = mode;
     self
   }
 
@@ -110,8 +118,17 @@ impl<'a> GuiLauncher<'a> {
       cmd.env(crate::gui::FORCE_SHARED_MEMORY, "1");
     }
     cmd.arg("--service-credential-on-stdin");
-    if self.minimized {
-      cmd.arg("--minimized");
+    match self.mode {
+      GuiLaunchMode::Manual => {}
+      GuiLaunchMode::Autostart => {
+        cmd.arg("--autostart");
+      }
+      GuiLaunchMode::Minimized => {
+        cmd.arg("--minimized");
+      }
+      GuiLaunchMode::InterfaceSwitch => {
+        cmd.arg("--interface-switch");
+      }
     }
     info!("Launching {}", program.display());
     super::desktop_child::launch_desktop_child(
@@ -233,7 +250,9 @@ impl<'a> GuiLauncher<'a> {
                 let credential = super::desktop_launcher::read_credential(service_output).await?
                   .ok_or_else(|| anyhow::anyhow!("Service closed before issuing the switch credential"))?;
                 anyhow::ensure!(credential.product_version() == self.version, "Service product version mismatch");
-                let launcher = Self::new(self.version, Arc::new(credential), variant).envs(self.envs.clone());
+                let launcher = Self::new(self.version, Arc::new(credential), variant)
+                  .mode(GuiLaunchMode::InterfaceSwitch)
+                  .envs(self.envs.clone());
                 let executable = match &program {
                   Some(program) => program.clone(),
                   None => launcher.resolve_program(cancellation, command.theme).await?,
@@ -334,12 +353,12 @@ impl<'a> GuiLauncher<'a> {
         .get_or_insert_with(|| std::env::vars().collect())
         .insert(super::gui_switch::READY_ENV.into(), path.to_string_lossy().into_owned());
     }
-    let minimized = self.minimized;
+    let mode = self.mode;
     let task_cancel = cancel.clone();
     let task = tokio::spawn(async move {
       GuiLauncher::new(&version, credential, variant)
         .envs(envs)
-        .minimized(minimized)
+        .mode(mode)
         .launch_program(&program, &task_cancel)
         .await
     });
@@ -382,8 +401,45 @@ mod tests {
       variant: crate::gui::GuiVariant::Tauri,
       programs,
       credential: Arc::new(SessionCredential::generate(Uuid::new_v4(), version).unwrap()),
-      minimized: false,
+      mode: GuiLaunchMode::Manual,
       envs: None,
+    }
+  }
+
+  #[tokio::test]
+  async fn forwards_launch_mode_to_the_gui() {
+    let dir = TempDir::new().unwrap();
+    let program = dir.path().join("gui");
+    let args = dir.path().join("args");
+    let mut gui = launcher(VERSION, vec![]);
+    let size = gui.credential.encode_frame().unwrap().len();
+    fs::write(
+      &program,
+      format!(
+        "#!/bin/sh\ndd bs=1 count={size} of=/dev/null 2>/dev/null || exit 1\nprintf '%s' \"$*\" > '{}'\n",
+        args.display()
+      ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    for (mode, suffix) in [
+      (GuiLaunchMode::Autostart, " --autostart"),
+      (GuiLaunchMode::Manual, ""),
+      (GuiLaunchMode::Minimized, " --minimized"),
+      (GuiLaunchMode::InterfaceSwitch, " --interface-switch"),
+    ] {
+      gui = gui.mode(mode);
+      assert!(
+        gui
+          .launch_program(&program, &CancellationToken::new())
+          .await
+          .unwrap()
+          .success()
+      );
+      assert_eq!(
+        fs::read_to_string(&args).unwrap(),
+        format!("--service-credential-on-stdin{suffix}")
+      );
     }
   }
 
@@ -555,7 +611,7 @@ mod tests {
         };
         let path = directory.path().join(name);
         fs::write(&path, format!(
-          "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} {version}'; exit 0; fi\nGP_SWITCH_GUI_VARIANT={name} exec '{}' --exact process::gui_launcher::tests::gui_process_fixture --ignored --nocapture\n",
+          "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{name} {version}'; exit 0; fi\nGP_SWITCH_GUI_VARIANT={name} GP_SWITCH_GUI_ARGS=\"$*\" exec '{}' --exact process::gui_launcher::tests::gui_process_fixture --ignored --nocapture\n",
           executable.display()
         )).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
@@ -673,8 +729,16 @@ mod tests {
     input.read_exact(&mut frame).unwrap();
     let directory = PathBuf::from(std::env::var_os("GP_SWITCH_DIRECTORY").unwrap());
     let variant = std::env::var("GP_SWITCH_GUI_VARIANT").unwrap();
+    let scenario = std::env::var("GP_SWITCH_SCENARIO").unwrap();
+    let replacement = variant == "gpgui-nsh" && !scenario.starts_with("cold-");
+    assert_eq!(
+      std::env::var("GP_SWITCH_GUI_ARGS")
+        .unwrap()
+        .split_whitespace()
+        .any(|arg| arg == "--interface-switch"),
+      replacement
+    );
     if variant == "gpgui-nsh" {
-      let scenario = std::env::var("GP_SWITCH_SCENARIO").unwrap();
       if scenario.ends_with("failure") {
         panic!("fixture: native host failed to initialize");
       }

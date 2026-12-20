@@ -13,7 +13,7 @@ pub(super) struct TerminalRestoration {
   terminal: File,
   error: Arc<File>,
   output: Option<Arc<File>>,
-  input_flags: nix::fcntl::FdFlag,
+  input_flags: nix::libc::c_int,
   termios: nix::libc::termios,
   active: AtomicBool,
 }
@@ -23,7 +23,7 @@ impl TerminalRestoration {
     terminal: File,
     error: Arc<File>,
     output: Option<Arc<File>>,
-    input_flags: nix::fcntl::FdFlag,
+    input_flags: nix::libc::c_int,
   ) -> io::Result<Arc<Self>> {
     let mut termios = std::mem::MaybeUninit::uninit();
     if unsafe { nix::libc::tcgetattr(terminal.as_raw_fd(), termios.as_mut_ptr()) } != 0 {
@@ -62,7 +62,7 @@ impl TerminalRestoration {
       let sequence = b"\x1b[?25h\x1b[?1049l";
       nix::libc::write(self.error.as_raw_fd(), sequence.as_ptr().cast(), sequence.len());
       nix::libc::dup2(self.error.as_raw_fd(), 2);
-      nix::libc::fcntl(0, nix::libc::F_SETFD, self.input_flags.bits());
+      nix::libc::fcntl(0, nix::libc::F_SETFD, self.input_flags);
       if let Some(output) = &self.output {
         nix::libc::dup2(output.as_raw_fd(), 1);
       }

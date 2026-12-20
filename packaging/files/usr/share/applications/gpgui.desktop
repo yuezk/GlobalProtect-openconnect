@@ -8,5 +8,6 @@ Categories=Network;Dialup;
 Exec=/usr/bin/gpclient launch-gui %u
 MimeType=x-scheme-handler/globalprotectcallback;
 Icon=gpgui
+StartupNotify=true
 StartupWMClass=com.yuezk.gpgui
 Keywords=GlobalProtect;Openconnect;SAML;connection;VPN;

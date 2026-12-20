@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use common::binary_paths;
 use gpapi::{
+  gui::DesktopActivation,
   os_profile::HostIdentity,
   service::{
     event::WsEvent,
@@ -119,15 +120,12 @@ impl WsServerContext {
     let mut state = self.state.lock().await;
     let prepared = self.registry.prepare_attach(permit)?;
 
-    let mut attached = ServerMessage::Attached {
+    let attached = ServerMessage::Attached {
       connection_id: control.connection_id(),
       current_revision: state.revision,
       snapshot: state.snapshot(),
     };
-    fit_snapshot_message(&mut attached).map_err(|_| SessionError::Unavailable)?;
-    control
-      .send(ConnectionCommand::Send(attached))
-      .map_err(|_| SessionError::Unavailable)?;
+    send_message(&control, attached).map_err(|_| SessionError::Unavailable)?;
     state.connections.insert(control.connection_id(), control);
     Ok(prepared)
   }
@@ -177,12 +175,11 @@ impl WsServerContext {
 
   pub async fn send_snapshot(&self, control: &ConnectionControl) -> Result<(), ()> {
     let state = self.state.lock().await;
-    let mut message = ServerMessage::Snapshot {
+    let message = ServerMessage::Snapshot {
       current_revision: state.revision,
       snapshot: state.snapshot(),
     };
-    fit_snapshot_message(&mut message)?;
-    control.send(ConnectionCommand::Send(message))
+    send_message(control, message)
   }
 
   pub async fn remove_connection(&self, connection_id: Uuid, session_id: Uuid, generation: u64) {
@@ -195,6 +192,14 @@ impl WsServerContext {
   }
 
   pub async fn send_event(&self, event: WsEvent) {
+    self.broadcast_event(event, None).await;
+  }
+
+  pub async fn activate_gui(&self, activation: Option<DesktopActivation>) {
+    self.broadcast_event(WsEvent::ActiveGui, activation).await;
+  }
+
+  async fn broadcast_event(&self, event: WsEvent, activation: Option<DesktopActivation>) {
     let mut state = self.state.lock().await;
     if let WsEvent::VpnEnv(env) = &event {
       state.snapshot = env.clone();
@@ -215,13 +220,12 @@ impl WsServerContext {
     state.revision = revision;
 
     state.connections.retain(|_, connection| {
-      if connection
-        .send(ConnectionCommand::Send(ServerMessage::Event {
-          revision,
-          event: event.clone(),
-        }))
-        .is_ok()
-      {
+      let message = ServerMessage::Event {
+        revision,
+        event: event.clone(),
+        activation: activation.clone(),
+      };
+      if send_message(connection, message).is_ok() {
         true
       } else {
         connection.close(CloseReason::InternalError);
@@ -418,9 +422,13 @@ fn build_snapshot(vpn_state: VpnState) -> VpnEnv {
   }
 }
 
-/// Apply the observation's explicit truncation policy to the space remaining in
-/// a complete envelope. Existing host/connection facts are never shortened.
-fn fit_snapshot_message(message: &mut ServerMessage) -> Result<(), ()> {
+fn send_message(control: &ConnectionControl, mut message: ServerMessage) -> Result<(), ()> {
+  fit_tunnel_message(&mut message)?;
+  control.send(ConnectionCommand::Send(message))
+}
+
+/// Trim only the outgoing copy. The monitor and service snapshot keep the full configuration.
+fn fit_tunnel_message(message: &mut ServerMessage) -> Result<(), ()> {
   let encoded_size = serde_json::to_vec(&message).map_err(|_| ())?.len();
   let Some(excess) = encoded_size.checked_sub(gpapi::service::transport::MAX_PLAINTEXT) else {
     return Ok(());
@@ -428,12 +436,20 @@ fn fit_snapshot_message(message: &mut ServerMessage) -> Result<(), ()> {
   if excess == 0 {
     return Ok(());
   }
-  let snapshot = match message {
-    ServerMessage::Attached { snapshot, .. } | ServerMessage::Snapshot { snapshot, .. } => snapshot,
+  let tunnel = match message {
+    ServerMessage::Attached { snapshot, .. }
+    | ServerMessage::Snapshot { snapshot, .. }
+    | ServerMessage::Event {
+      event: WsEvent::VpnEnv(snapshot),
+      ..
+    } => &mut snapshot.tunnel_state,
+    ServerMessage::Event {
+      event: WsEvent::TunnelState(tunnel),
+      ..
+    } => tunnel,
     _ => return Err(()),
   };
-  let configuration = snapshot
-    .tunnel_state
+  let configuration = tunnel
     .as_mut()
     .and_then(|state| state.configuration.as_mut())
     .ok_or(())?;
@@ -499,6 +515,49 @@ mod tests {
     rx.recv().await.unwrap();
     context.commit_connection(&permit, &control).await.unwrap();
     (control, credential.session_id(), prepared.generation, rx)
+  }
+
+  #[tokio::test]
+  async fn active_gui_forwards_the_launch_context_once() {
+    let (context, registry) = context();
+    let (_control, _, _, mut commands) = attach(&context, &registry).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/active-gui", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, crate::routes::routes(context)).await });
+    let client = gpapi::utils::request::client_builder().no_proxy().build().unwrap();
+
+    let response = client
+      .post(&endpoint)
+      .json(&serde_json::json!({
+        "startupId": "launcher_TIME1234",
+        "waylandToken": "compositor-token"
+      }))
+      .send()
+      .await
+      .unwrap();
+    assert!(response.status().is_success());
+
+    let ConnectionCommand::Send(ServerMessage::Event {
+      event: WsEvent::ActiveGui,
+      activation: Some(activation),
+      ..
+    }) = commands.try_recv().unwrap()
+    else {
+      panic!("expected the GUI activation with the original launch context");
+    };
+    assert_eq!(activation.x11_timestamp(), Some(1234));
+    assert_eq!(activation.wayland_token(), Some("compositor-token"));
+
+    assert!(client.post(&endpoint).send().await.unwrap().status().is_success());
+    assert!(matches!(
+      commands.try_recv(),
+      Ok(ConnectionCommand::Send(ServerMessage::Event {
+        event: WsEvent::ActiveGui,
+        activation: None,
+        ..
+      }))
+    ));
+    server.abort();
   }
 
   #[tokio::test]
@@ -578,22 +637,42 @@ mod tests {
     assert!(samples.borrow().is_none());
   }
 
-  #[test]
-  fn snapshot_budget_trims_observation_without_changing_existing_metadata() {
+  fn snapshot_with_routes() -> VpnEnv {
     use gpapi::session::desktop::tunnel::{TunnelConfiguration, TunnelPhase, TunnelState, TunnelTransport};
     let mut snapshot = build_snapshot(VpnState::Disconnected);
     let mut configuration = TunnelConfiguration::default();
-    configuration.included_routes.items = vec!["r".repeat(1000); 15];
-    configuration.included_routes.total_count = 15;
+    configuration.included_routes.items = (0..1200).map(|i| format!("10.{}.{}.0/24", i / 256, i % 256)).collect();
+    configuration.included_routes.total_count = 1200;
+    configuration.excluded_routes.items = vec!["192.168.100.0/24".into()];
+    configuration.excluded_routes.total_count = 1;
     snapshot.tunnel_state = Some(TunnelState {
       tunnel_id: Uuid::nil(),
-      sequence: 4,
+      sequence: 1,
       phase: TunnelPhase::Connected,
       configuration_revision: 1,
       configuration: Some(configuration),
       transport: TunnelTransport::IpsecEsp,
-      elapsed_ms: 600_000,
+      elapsed_ms: 0,
     });
+    snapshot
+  }
+
+  #[test]
+  fn environment_updates_keep_all_routes_that_fit_the_transport() {
+    let snapshot = snapshot_with_routes();
+    let mut message = ServerMessage::Event {
+      revision: 1,
+      event: WsEvent::VpnEnv(snapshot),
+      activation: None,
+    };
+    let original = serde_json::to_vec(&message).unwrap();
+    fit_tunnel_message(&mut message).unwrap();
+    assert_eq!(serde_json::to_vec(&message).unwrap(), original);
+  }
+
+  #[test]
+  fn snapshot_budget_trims_observation_without_changing_existing_metadata() {
+    let mut snapshot = snapshot_with_routes();
     let original_metadata = "a".repeat(52_000);
     snapshot.auth_executable = original_metadata.clone();
     let mut message = ServerMessage::Snapshot {
@@ -601,7 +680,7 @@ mod tests {
       snapshot,
     };
     assert!(serde_json::to_vec(&message).unwrap().len() > gpapi::service::transport::MAX_PLAINTEXT);
-    fit_snapshot_message(&mut message).unwrap();
+    fit_tunnel_message(&mut message).unwrap();
     assert!(serde_json::to_vec(&message).unwrap().len() <= gpapi::service::transport::MAX_PLAINTEXT);
     let ServerMessage::Snapshot {
       mut snapshot,
@@ -614,10 +693,10 @@ mod tests {
     assert_eq!(snapshot.auth_executable, original_metadata);
     let configuration = snapshot.tunnel_state.as_ref().unwrap().configuration.as_ref().unwrap();
     assert!(configuration.included_routes.truncated);
-    assert_eq!(configuration.included_routes.total_count, 15);
+    assert_eq!(configuration.included_routes.total_count, 1200);
     snapshot.auth_executable = "a".repeat(gpapi::service::transport::MAX_PLAINTEXT);
     assert!(
-      fit_snapshot_message(&mut ServerMessage::Snapshot {
+      fit_tunnel_message(&mut ServerMessage::Snapshot {
         current_revision: 9,
         snapshot
       })

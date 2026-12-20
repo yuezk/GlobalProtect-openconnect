@@ -67,9 +67,12 @@ impl Consumer {
       .unwrap()
   }
   async fn configure(&mut self) {
+    self.configure_with(configuration()).await;
+  }
+  async fn configure_with(&mut self, config: Configuration) {
     self
       .native
-      .send(Native::Event(Event::Configuration(Some(configuration()))))
+      .send(Native::Event(Event::Configuration(Some(config))))
       .await
       .unwrap();
     let Message::Configure {
@@ -86,7 +89,10 @@ impl Consumer {
     assert_eq!(bootstrap.decode().unwrap(), b"consumer bootstrap");
   }
   async fn activate(&mut self) {
-    self.configure().await;
+    self.activate_with(configuration()).await;
+  }
+  async fn activate_with(&mut self, config: Configuration) {
+    self.configure_with(config).await;
     self
       .native
       .send(Native::Established(VpnSessionInfo::default()))
@@ -119,6 +125,31 @@ fn configuration() -> Configuration {
     mtu: Some(1400),
     ..Default::default()
   }
+}
+
+#[tokio::test]
+async fn omitted_routes_do_not_prevent_activation() {
+  let mut consumer = Consumer::new();
+  let mut config = configuration();
+  config.included_routes.total_count = 2000;
+  config.included_routes.items = vec!["10.0.0.0/8".into(); 1200];
+  config.included_routes.truncated = true;
+  config.truncated = true;
+  consumer.activate_with(config).await;
+}
+
+#[test]
+fn incomplete_addresses_dns_or_search_domains_prevent_startup() {
+  let mut config = configuration();
+  config.truncated = true;
+  config.addresses_truncated = true;
+  assert!(observed_network(config.clone()).is_err());
+  config.addresses_truncated = false;
+  config.dns.truncated = true;
+  assert!(observed_network(config.clone()).is_err());
+  config.dns.truncated = false;
+  config.search_domains.truncated = true;
+  assert!(observed_network(config).is_err());
 }
 
 #[tokio::test]

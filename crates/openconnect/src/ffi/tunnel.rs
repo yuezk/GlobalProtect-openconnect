@@ -9,8 +9,6 @@ use crate::{
 };
 
 const TEXT_LIMIT: usize = 1024;
-const COPY_BUDGET: usize = 16 * 1024;
-const LIST_LIMIT: usize = 256;
 
 #[repr(C)]
 struct SplitInclude {
@@ -44,23 +42,16 @@ struct Stats {
   rx_bytes: u64,
 }
 
-struct CopyBudget {
-  remaining: usize,
+#[derive(Default)]
+struct ConfigurationReader {
   truncated: bool,
 }
 
-impl CopyBudget {
-  fn new() -> Self {
-    Self {
-      remaining: COPY_BUDGET,
-      truncated: false,
-    }
-  }
-
+impl ConfigurationReader {
   fn text(&mut self, bytes: &[u8]) -> String {
-    let limit = self.remaining.min(TEXT_LIMIT).min(bytes.len());
+    let limit = TEXT_LIMIT.min(bytes.len());
     // Lossy UTF-8 is bounded before allocation, then truncated at a character
-    // boundary so replacement characters cannot exceed the retained budget.
+    // boundary so replacement characters cannot exceed the text limit.
     let mut text = String::from_utf8_lossy(&bytes[..limit]).into_owned();
     let mut end = text.len().min(limit);
     while !text.is_char_boundary(end) {
@@ -68,7 +59,6 @@ impl CopyBudget {
     }
     text.truncate(end);
     self.truncated |= end < bytes.len();
-    self.remaining -= text.len();
     text
   }
 
@@ -85,7 +75,7 @@ impl CopyBudget {
   fn push(&mut self, list: &mut NativeList, bytes: &[u8]) {
     list.total_count = list.total_count.saturating_add(1);
     // Retain whole list entries; the native list is not a user-owned buffer.
-    if list.items.len() >= LIST_LIMIT || bytes.len() > TEXT_LIMIT || bytes.len() > self.remaining {
+    if bytes.len() > TEXT_LIMIT {
       list.truncated = true;
       self.truncated = true;
       return;
@@ -109,20 +99,30 @@ impl CopyBudget {
 }
 
 unsafe fn configuration(interface: *const c_char, raw: &IpInfo) -> Configuration {
-  let mut budget = CopyBudget::new();
+  let mut reader = ConfigurationReader::default();
+  // Capture address completeness before copying diagnostic fields. GlobalProtect
+  // may supply the IPv6 address and prefix together in netmask6.
+  let ipv4 = unsafe { reader.optional(raw.addr) };
+  let ipv6 = unsafe { reader.optional(raw.addr6) };
+  let mut addresses_truncated = reader.truncated;
+  let netmask6 = unsafe { reader.optional(raw.netmask6) };
+  if ipv6.is_none() {
+    addresses_truncated = reader.truncated;
+  }
   let mut result = Configuration {
-    interface: unsafe { budget.optional(interface) },
-    ipv4: unsafe { budget.optional(raw.addr) },
-    netmask: unsafe { budget.optional(raw.netmask) },
-    ipv6: unsafe { budget.optional(raw.addr6) },
-    netmask6: unsafe { budget.optional(raw.netmask6) },
-    server_ip: unsafe { budget.optional(raw.gateway_addr) },
+    interface: unsafe { reader.optional(interface) },
+    ipv4,
+    netmask: unsafe { reader.optional(raw.netmask) },
+    ipv6,
+    netmask6,
+    addresses_truncated,
+    server_ip: unsafe { reader.optional(raw.gateway_addr) },
     mtu: u32::try_from(raw.mtu).ok().filter(|mtu| *mtu > 0),
     ..Configuration::default()
   };
   for server in raw.dns {
     if !server.is_null() {
-      budget.push(&mut result.dns, unsafe { CStr::from_ptr(server) }.to_bytes());
+      reader.push(&mut result.dns, unsafe { CStr::from_ptr(server) }.to_bytes());
     }
   }
   if !raw.domain.is_null() {
@@ -132,14 +132,14 @@ unsafe fn configuration(interface: *const c_char, raw: &IpInfo) -> Configuration
       .split(u8::is_ascii_whitespace)
     {
       if !domain.is_empty() {
-        budget.push(&mut result.search_domains, domain);
+        reader.push(&mut result.search_domains, domain);
       }
     }
   }
-  result.split_dns = unsafe { budget.routes(raw.split_dns) };
-  result.included_routes = unsafe { budget.routes(raw.split_includes) };
-  result.excluded_routes = unsafe { budget.routes(raw.split_excludes) };
-  result.truncated = budget.truncated;
+  result.split_dns = unsafe { reader.routes(raw.split_dns) };
+  result.included_routes = unsafe { reader.routes(raw.split_includes) };
+  result.excluded_routes = unsafe { reader.routes(raw.split_excludes) };
+  result.truncated = reader.truncated;
   result
 }
 
@@ -244,7 +244,53 @@ mod tests {
   }
 
   #[test]
-  fn observation_budget_keeps_whole_entries_and_counts_omitted_values() {
+  fn large_route_lists_preserve_included_and_excluded_routes() {
+    let routes: Vec<_> = (0..5000)
+      .map(|i| CString::new(format!("10.{}.{}.0/24", i / 256, i % 256)).unwrap())
+      .collect();
+    let mut nodes = Vec::with_capacity(routes.len());
+    for route in routes.iter().rev() {
+      nodes.push(SplitInclude {
+        route: route.as_ptr(),
+        next: nodes.last().map_or(std::ptr::null(), std::ptr::from_ref),
+      });
+    }
+    let address = CString::new("10.0.0.2").unwrap();
+    let excluded = SplitInclude {
+      route: c"192.168.100.0/24".as_ptr(),
+      next: std::ptr::null(),
+    };
+    let raw = IpInfo {
+      addr: address.as_ptr(),
+      split_excludes: &excluded,
+      split_includes: nodes.last().unwrap(),
+      ..empty_info()
+    };
+    let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
+    assert_eq!(snapshot.included_routes.total_count, 5000);
+    assert_eq!(snapshot.included_routes.items.len(), 5000);
+    assert_eq!(snapshot.included_routes.items[4999], "10.19.135.0/24");
+    assert_eq!(snapshot.excluded_routes.items, ["192.168.100.0/24"]);
+    assert!(!snapshot.truncated);
+  }
+
+  #[test]
+  fn shortened_netmask6_only_affects_addresses_when_used_as_the_ipv6_address() {
+    let mask = CString::new("x".repeat(TEXT_LIMIT + 1)).unwrap();
+    let address = CString::new("2001:db8::1").unwrap();
+    let mut raw = IpInfo {
+      netmask6: mask.as_ptr(),
+      ..empty_info()
+    };
+    assert!(unsafe { configuration(std::ptr::null(), &raw) }.addresses_truncated);
+    raw.addr6 = address.as_ptr();
+    let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
+    assert!(snapshot.truncated);
+    assert!(!snapshot.addresses_truncated);
+  }
+
+  #[test]
+  fn oversized_values_do_not_limit_other_entries() {
     let domain = CString::new(
       std::iter::repeat_n("example.internal", 2000)
         .collect::<Vec<_>>()
@@ -259,10 +305,11 @@ mod tests {
     };
     let snapshot = unsafe { configuration(std::ptr::null(), &raw) };
     assert!(snapshot.truncated);
+    assert!(snapshot.addresses_truncated);
     assert!(snapshot.ipv6.as_ref().unwrap().len() <= TEXT_LIMIT);
     assert_eq!(snapshot.search_domains.total_count, 2000);
-    assert!(snapshot.search_domains.truncated);
-    assert!(snapshot.search_domains.items.len() <= LIST_LIMIT);
+    assert!(!snapshot.search_domains.truncated);
+    assert_eq!(snapshot.search_domains.items.len(), 2000);
     assert!(
       snapshot
         .search_domains
@@ -270,8 +317,6 @@ mod tests {
         .iter()
         .all(|item| item == "example.internal")
     );
-    let retained = snapshot.ipv6.unwrap().len() + snapshot.search_domains.items.iter().map(String::len).sum::<usize>();
-    assert!(retained <= COPY_BUDGET);
   }
 
   #[test]

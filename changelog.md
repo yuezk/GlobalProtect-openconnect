@@ -1,5 +1,27 @@
 # Changelog
 
+## 3.8.0
+
+### Added
+
+- Start GP Connect automatically at login, with the option to keep the main window hidden.
+- Remember usernames separately for each VPN portal and gateway.
+- Include Bitdefender GravityZone version information in HIP reports on Linux and Windows.
+- On Linux, FreeBSD, and OpenBSD, choose **Use alternate storage** in the **Reset State** dialog if secure storage prevents GP Connect from starting. Resetting clears local settings.
+
+### Improved
+
+- Keep the VPN connected if secure storage becomes temporarily unavailable while the license is still authorized.
+- Keep Local Proxy connected even when the full route list is too large to show in connection details.
+
+### Fixed
+
+- Prevent HTTPS and SSH connections from stalling on some AES-GCM VPNs when MTU is set to Auto.
+- Bring the main window and Settings to the front on X11 even when `wmctrl` is missing.
+- Make the macOS menu bar icon respond to clicks again after you hide and show it.
+- On Windows, apply the VPN’s DNS servers when all DNS traffic goes through the VPN and restore the previous settings on disconnect.
+- Prevent `gpclient` from reusing another account’s saved credentials when you specify a username.
+
 ## 3.7.1
 
 ### Added

@@ -1,5 +1,7 @@
 use tauri::WebviewWindow;
 
+use crate::gui::DesktopActivation;
+
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WindowTypeHint {
@@ -48,26 +50,26 @@ fn macos_title_bar_height(version: &os_info::Version) -> f64 {
 }
 
 pub trait WindowExt {
-  fn raise(&self) -> anyhow::Result<()>;
+  fn raise(&self, activation: Option<DesktopActivation>) -> anyhow::Result<()>;
 }
 
 impl WindowExt for WebviewWindow {
   #[cfg(target_os = "macos")]
-  fn raise(&self) -> anyhow::Result<()> {
+  fn raise(&self, _: Option<DesktopActivation>) -> anyhow::Result<()> {
     self.show()?;
     self.set_focus()?;
     Ok(())
   }
 
   #[cfg(target_os = "windows")]
-  fn raise(&self) -> anyhow::Result<()> {
+  fn raise(&self, _: Option<DesktopActivation>) -> anyhow::Result<()> {
     self.show()?;
     Ok(())
   }
 
   #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-  fn raise(&self) -> anyhow::Result<()> {
-    unix::raise_window(self)
+  fn raise(&self, activation: Option<DesktopActivation>) -> anyhow::Result<()> {
+    unix::raise_window(self, activation)
   }
 }
 
@@ -91,102 +93,67 @@ mod tests {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod unix {
-  use std::{process::ExitStatus, time::Duration};
+  use std::ffi::CString;
 
-  use anyhow::bail;
   use gtk::{
     EventBox,
-    glib::{self, Cast},
+    gdk::prelude::DisplayExtManual,
+    glib::{CastNone, translate::ToGlibPtr},
     traits::{EventBoxExt, GtkWindowExt, WidgetExt},
   };
-  use log::info;
+  use log::warn;
   use tauri::WebviewWindow;
-  use tokio::process::Command;
 
-  /// Wrapper to mark a non-Send closure as Send for dispatch to the GTK main thread.
-  ///
-  /// SAFETY: The caller must ensure the closure is only executed on the GTK main
-  /// thread. This is guaranteed by `glib::MainContext::default().invoke()`.
-  struct SendFn(Box<dyn FnOnce()>);
-  unsafe impl Send for SendFn {}
+  use super::DesktopActivation;
 
-  impl SendFn {
-    fn invoke(self) {
-      (self.0)();
-    }
-  }
-
-  pub fn raise_window(win: &WebviewWindow) -> anyhow::Result<()> {
-    let is_wayland = std::env::var("XDG_SESSION_TYPE").unwrap_or_default() == "wayland";
-
-    if is_wayland {
-      let gtk_win = win.gtk_window()?;
-
-      // GTK operations must run on the main thread. When this function is called
-      // from a background thread (e.g., rspc handler on a tokio worker), calling
-      // GTK widget methods directly causes crashes in GTK's CSS subsystem
-      // (gtk_css_value_inherit_free assertion failure). Dispatch to the main
-      // thread via glib::MainContext to ensure thread safety.
-      let send_fn = SendFn(Box::new(move || {
-        if let Some(header) = gtk_win.titlebar() {
-          let _ = header.downcast::<EventBox>().map(|event_box| {
-            event_box.set_above_child(false);
-          });
+  pub fn raise_window(win: &WebviewWindow, activation: Option<DesktopActivation>) -> anyhow::Result<()> {
+    let window = win.clone();
+    win.run_on_main_thread(move || {
+      let gtk_window = match window.gtk_window() {
+        Ok(gtk_window) => gtk_window,
+        Err(error) => {
+          warn!("Could not present window {}: {error}", window.label());
+          return;
         }
+      };
 
-        gtk_win.hide();
-        gtk_win.show_all();
-      }));
-
-      glib::MainContext::default().invoke(move || send_fn.invoke());
-    } else {
-      if !win.is_visible()? {
-        win.show()?;
+      // Tao uses an EventBox as the titlebar for undecorated Wayland windows.
+      if let Some(titlebar) = gtk_window.titlebar().and_downcast::<EventBox>() {
+        titlebar.set_above_child(false);
       }
-      let title = win.title()?;
-      tokio::spawn(async move {
-        if let Err(err) = wmctrl_raise_window(&title).await {
-          info!("Window not raised: {}", err);
-        }
-      });
-    }
 
-    // Calling window.show() on window object will cause the menu to be shown.
-    // We need to hide it again.
+      let display = gtk_window.display();
+      let backend = display.backend();
+      let mut timestamp = gtk::current_event_time();
+      if backend.is_x11()
+        && let Some(activation) = &activation
+      {
+        if let Some(id) = activation.startup_id() {
+          gtk_window.set_startup_id(id);
+        }
+        if let Some(launch_time) = activation.x11_timestamp() {
+          timestamp = launch_time;
+        }
+      }
+      if !gtk_window.is_visible() {
+        // Show WebKit and its GTK containers along with the toplevel.
+        gtk_window.show_all();
+      }
+      if backend.is_wayland()
+        && let Some(token) = activation.as_ref().and_then(DesktopActivation::wayland_token)
+        && let Ok(token) = CString::new(token)
+      {
+        // GTK3 consumes the startup ID from the Wayland display when presenting.
+        // The display was checked above and GDK copies the string.
+        let display: *mut gtk::gdk::ffi::GdkDisplay = display.to_glib_none().0;
+        unsafe {
+          gdk_wayland_sys::gdk_wayland_display_set_startup_notification_id(display.cast(), token.as_ptr());
+        }
+        timestamp = gtk::gdk::ffi::GDK_CURRENT_TIME as u32;
+      }
+      gtk_window.present_with_time(timestamp);
+    })?;
     win.hide_menu()?;
-
     Ok(())
-  }
-
-  async fn wmctrl_raise_window(title: &str) -> anyhow::Result<()> {
-    let mut counter = 0;
-
-    loop {
-      if let Ok(exit_status) = wmctrl_try_raise_window(title).await {
-        if exit_status.success() {
-          info!("Window raised after {} attempts", counter + 1);
-          return Ok(());
-        }
-      }
-
-      if counter >= 10 {
-        bail!("Failed to raise window: {}", title)
-      }
-
-      counter += 1;
-      tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-  }
-
-  async fn wmctrl_try_raise_window(title: &str) -> anyhow::Result<ExitStatus> {
-    let exit_status = Command::new("wmctrl")
-      .arg("-F")
-      .arg("-a")
-      .arg(title)
-      .spawn()?
-      .wait()
-      .await?;
-
-    Ok(exit_status)
   }
 }
