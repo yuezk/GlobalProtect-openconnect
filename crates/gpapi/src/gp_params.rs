@@ -41,6 +41,7 @@ pub struct GpParams {
   os_profile: OsProfile,
   // Transport
   ignore_tls_errors: bool,
+  origin_verifier: Option<std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>>,
   certificate: Option<String>,
   sslkey: Option<String>,
   key_password: Option<String>,
@@ -72,6 +73,11 @@ impl GpParams {
 
   pub fn ignore_tls_errors(&self) -> bool {
     self.ignore_tls_errors
+  }
+
+  /// For a single-origin client with a caller-owned server trust policy.
+  pub fn set_origin_verifier(&mut self, verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>) {
+    self.origin_verifier = Some(verifier);
   }
 
   // ─── OsProfile accessor ─────────────────────────────────────────────────
@@ -165,7 +171,13 @@ impl GpParams {
   }
 
   pub(crate) fn client_builder(&self) -> anyhow::Result<ClientBuilder> {
-    let builder = if let Some(identity) = &self.prepared_identity {
+    let builder = if let Some(verifier) = &self.origin_verifier {
+      anyhow::ensure!(
+        !self.has_client_identity() && !self.ignore_tls_errors,
+        "Conflicting TLS policies"
+      );
+      crate::utils::request::origin_client_builder(verifier.clone())?
+    } else if let Some(identity) = &self.prepared_identity {
       identity.client_builder(self.ignore_tls_errors)?
     } else if let Some(cert) = self.certificate.as_deref() {
       info!("Using client certificate authentication...");
@@ -250,6 +262,7 @@ impl GpParamsBuilder {
       prepared_identity: self.prepared_identity.clone(),
       os_profile: self.os_profile.clone(),
       ignore_tls_errors: self.ignore_tls_errors,
+      origin_verifier: None,
       certificate: self.certificate.clone(),
       sslkey: self.sslkey.clone(),
       key_password: self.key_password.clone(),

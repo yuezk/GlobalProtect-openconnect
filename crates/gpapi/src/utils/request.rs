@@ -183,6 +183,35 @@ fn write_identity_file(
   Ok(file)
 }
 
+pub(crate) fn origin_client_builder(
+  verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+) -> anyhow::Result<reqwest::ClientBuilder> {
+  let mut config = rustls::ClientConfig::builder_with_provider(client_tls::provider().into())
+    .with_safe_default_protocol_versions()?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier)
+    .with_no_client_auth();
+  config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+  // A TLS verifier sees the host but not the port. Never carry it to a different origin.
+  let redirects = reqwest::redirect::Policy::custom(|attempt| {
+    if attempt
+      .previous()
+      .first()
+      .is_some_and(|url| url.origin() != attempt.url().origin())
+    {
+      attempt.error("VPN request redirected to a different origin")
+    } else {
+      reqwest::redirect::Policy::default().redirect(attempt)
+    }
+  });
+  Ok(
+    client_builder()
+      .https_only(true)
+      .redirect(redirects)
+      .tls_backend_preconfigured(config),
+  )
+}
+
 /// Ordinary Reqwest construction with the shared rustls provider initialized.
 pub fn client_builder() -> reqwest::ClientBuilder {
   if rustls::crypto::CryptoProvider::get_default().is_none() {
