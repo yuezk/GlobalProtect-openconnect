@@ -56,6 +56,11 @@ impl fmt::Display for ServerTlsError {
 impl Error for ServerTlsError {}
 
 impl ServerTlsErrorKind {
+  /// Classify TLS failures from transports outside the HTTP request layer.
+  pub fn from_transport(error: &(dyn Error + 'static), has_client_identity: bool) -> Option<Self> {
+    classify_with_identity(error, has_client_identity)
+  }
+
   /// One classification interface for CLI hints and desktop error mapping.
   pub fn from_error(error: &anyhow::Error) -> Option<Self> {
     error.chain().find_map(|source| {

@@ -185,12 +185,16 @@ fn write_identity_file(
 
 pub(crate) fn origin_client_builder(
   verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+  identity: Option<CertifiedKey>,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
-  let mut config = rustls::ClientConfig::builder_with_provider(client_tls::provider().into())
+  let builder = rustls::ClientConfig::builder_with_provider(client_tls::provider().into())
     .with_safe_default_protocol_versions()?
     .dangerous()
-    .with_custom_certificate_verifier(verifier)
-    .with_no_client_auth();
+    .with_custom_certificate_verifier(verifier);
+  let mut config = match identity {
+    Some(key) => builder.with_client_cert_resolver(std::sync::Arc::new(rustls::sign::SingleCertAndKey::from(key))),
+    None => builder.with_no_client_auth(),
+  };
   config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
   // A TLS verifier sees the host but not the port. Never carry it to a different origin.
   let redirects = reqwest::redirect::Policy::custom(|attempt| {

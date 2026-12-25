@@ -41,6 +41,7 @@ pub struct GpParams {
   os_profile: OsProfile,
   // Transport
   ignore_tls_errors: bool,
+  origin_identity: Option<rustls::sign::CertifiedKey>,
   origin_verifier: Option<std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>>,
   certificate: Option<String>,
   sslkey: Option<String>,
@@ -76,7 +77,12 @@ impl GpParams {
   }
 
   /// For a single-origin client with a caller-owned server trust policy.
-  pub fn set_origin_verifier(&mut self, verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>) {
+  pub fn set_origin_tls(
+    &mut self,
+    verifier: std::sync::Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    identity: Option<rustls::sign::CertifiedKey>,
+  ) {
+    self.origin_identity = identity;
     self.origin_verifier = Some(verifier);
   }
 
@@ -167,16 +173,16 @@ impl GpParams {
   }
 
   pub(crate) fn has_client_identity(&self) -> bool {
-    self.prepared_identity.is_some() || self.certificate.is_some()
+    self.origin_identity.is_some() || self.prepared_identity.is_some() || self.certificate.is_some()
   }
 
   pub(crate) fn client_builder(&self) -> anyhow::Result<ClientBuilder> {
     let builder = if let Some(verifier) = &self.origin_verifier {
       anyhow::ensure!(
-        !self.has_client_identity() && !self.ignore_tls_errors,
+        self.prepared_identity.is_none() && self.certificate.is_none() && !self.ignore_tls_errors,
         "Conflicting TLS policies"
       );
-      crate::utils::request::origin_client_builder(verifier.clone())?
+      crate::utils::request::origin_client_builder(verifier.clone(), self.origin_identity.clone())?
     } else if let Some(identity) = &self.prepared_identity {
       identity.client_builder(self.ignore_tls_errors)?
     } else if let Some(cert) = self.certificate.as_deref() {
@@ -263,6 +269,7 @@ impl GpParamsBuilder {
       os_profile: self.os_profile.clone(),
       ignore_tls_errors: self.ignore_tls_errors,
       origin_verifier: None,
+      origin_identity: None,
       certificate: self.certificate.clone(),
       sslkey: self.sslkey.clone(),
       key_password: self.key_password.clone(),
