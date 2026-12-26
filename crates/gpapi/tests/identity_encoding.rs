@@ -97,7 +97,7 @@ fn traditional_encrypted_pem_preserves_password_errors() {
             let key = rustls_pemfile::private_key(&mut std::io::Cursor::new(pem))
               .unwrap()
               .unwrap();
-            rustls::crypto::ring::sign::any_supported_type(&key)
+            rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
               .unwrap()
               .public_key()
               .unwrap()

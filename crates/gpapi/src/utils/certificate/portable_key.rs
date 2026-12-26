@@ -15,7 +15,7 @@ pub(in crate::utils) struct ClientKey {
 impl ClientKey {
   pub(in crate::utils) fn load(key: &PrivateKeyDer<'_>) -> anyhow::Result<Self> {
     super::validate_private_key(key)?;
-    let key = rustls::crypto::ring::default_provider()
+    let key = rustls::crypto::aws_lc_rs::default_provider()
       .key_provider
       .load_private_key(key.clone_key())
       .map_err(|_| RequestIdentityError::InvalidKey)?;
