@@ -20,6 +20,41 @@ use crate::{
 
 use super::csc;
 
+/// The portal controls mobile DNS independently of desktop traffic splitting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MobileDns {
+  #[default]
+  Unspecified,
+  All,
+  Included,
+  Invalid,
+}
+
+fn mobile_dns(root: &Element) -> MobileDns {
+  let Some(agent) = root.descendant("agent-config") else {
+    return MobileDns::Unspecified;
+  };
+  let mut options = agent
+    .children
+    .iter()
+    .filter_map(xmltree::XMLNode::as_element)
+    .filter(|child| child.name == "split-tunnel-option-mobile");
+  let Some(option) = options.next() else {
+    return MobileDns::Unspecified;
+  };
+  // A portal fetch error can trigger gateway discovery. Carry an invalid
+  // value through authentication so the DNS policy can reject it explicitly.
+  if options.next().is_some() || option.children.iter().any(|child| child.as_element().is_some()) {
+    return MobileDns::Invalid;
+  }
+  match option.get_text().unwrap_or_default().trim() {
+    "yes" => MobileDns::All,
+    "no" => MobileDns::Included,
+    _ => MobileDns::Invalid,
+  }
+}
+
 #[derive(Debug, Serialize, Type)]
 #[serde(rename_all = "camelCase")]
 pub struct PortalConfig {
@@ -28,6 +63,9 @@ pub struct PortalConfig {
   config_cred: Credential,
   gateways: Vec<Gateway>,
   connect_method: Option<String>,
+  #[serde(skip)]
+  #[specta(skip)]
+  mobile_dns: MobileDns,
   config_digest: Option<String>,
   /**
    * Variants:
@@ -84,6 +122,10 @@ impl PortalPolicy {
 }
 
 impl PortalConfig {
+  pub fn mobile_dns(&self) -> MobileDns {
+    self.mobile_dns
+  }
+
   pub fn portal(&self) -> &str {
     &self.portal
   }
@@ -367,6 +409,7 @@ async fn parse_portal_policy(
       config_cred: cred.clone(),
       gateways: Vec::new(),
       connect_method,
+      mobile_dns: mobile_dns(&root),
       config_digest: config_digest.map(|s| s.to_string()),
       internal_host_detection: None,
       internal_detection,
@@ -454,6 +497,34 @@ fn parse_internal_detection(element: &Element) -> anyhow::Result<Option<Internal
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn mobile_dns_survives_gateway_selection_independently_of_desktop_policy() {
+    let credential = crate::credential::PasswordCredential::new("alice", "password").into();
+    for (value, expected) in [
+      (None, MobileDns::Unspecified),
+      (Some("yes"), MobileDns::All),
+      (Some("no"), MobileDns::Included),
+      (Some(""), MobileDns::Invalid),
+      (Some("unexpected"), MobileDns::Invalid),
+    ] {
+      let mobile = value
+        .map(|v| format!("<split-tunnel-option-mobile>{v}</split-tunnel-option-mobile>"))
+        .unwrap_or_default();
+      let xml = format!(
+        "<policy><agent-config><split-tunnel-option>network-traffic</split-tunnel-option>{mobile}</agent-config></policy>"
+      );
+      let parsed = parse_portal_policy(
+        "portal.example",
+        &credential,
+        parse_xml(&xml),
+        &CancellationToken::new(),
+      )
+      .await
+      .unwrap();
+      assert_eq!(parsed.external_gateways().mobile_dns(), expected);
+    }
+  }
 
   #[tokio::test]
   async fn parsed_policy_keeps_location_selection_explicit() {
