@@ -39,7 +39,7 @@ pub(super) fn identity_client_builder(
   identity: Arc<CertifiedKey>,
   ignore_server_certificate_errors: bool,
 ) -> anyhow::Result<reqwest::ClientBuilder> {
-  let provider = Arc::new(rustls::crypto::ring::default_provider());
+  let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
   let config = ClientConfig::builder_with_provider(provider.clone()).with_safe_default_protocol_versions()?;
   let config = if ignore_server_certificate_errors {
     config
