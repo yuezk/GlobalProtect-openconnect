@@ -4,6 +4,7 @@ pub mod base64;
 mod certificate;
 pub mod checksum;
 mod client_tls;
+pub use client_tls::provider as tls_provider;
 pub mod crypto;
 #[cfg(feature = "desktop")]
 pub mod env_utils;

@@ -49,7 +49,7 @@ Requires Apple silicon and macOS 13+.
 #### Homebrew
 
 ```bash
-brew install --cask yuezk/gp-connect/gp-connect
+brew install --cask gp-connect
 ```
 
 #### DMG installer

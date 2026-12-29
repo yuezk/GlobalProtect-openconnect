@@ -15,12 +15,14 @@ use super::{
   request::RequestIdentityError,
 };
 
-#[allow(
-  deprecated,
-  reason = "Keep ring for consistent TLS and client key handling across supported platforms"
-)]
-pub(super) fn provider() -> rustls::crypto::CryptoProvider {
-  rustls::crypto::ring::default_provider()
+/// Keep the initial ClientHello small for enterprise firewalls that cannot
+/// process a key share spanning multiple TCP segments.
+pub fn provider() -> rustls::crypto::CryptoProvider {
+  use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+  rustls::crypto::CryptoProvider {
+    kx_groups: vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1],
+    ..default_provider()
+  }
 }
 
 pub(super) fn pem_certified_key(certificate: &[u8], key: &[u8]) -> anyhow::Result<Arc<CertifiedKey>> {

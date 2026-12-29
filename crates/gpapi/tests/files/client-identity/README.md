@@ -80,7 +80,7 @@ the real loader/handshake separately from these HTTP/import tests.
 
 Desktop local matching and signing use GnuTLS. The VPN server validates client
 certificate extensions and trust; HTTP server trust still uses the platform
-verifier with Rustls/ring. RSA-PSS and P-521 key types deliberately fail before connecting
+verifier with Rustls and AWS-LC. RSA-PSS and P-521 key types deliberately fail before connecting
 until the HTTP transport can negotiate them correctly on both TLS versions.
 This differs from ordinary RSA keys producing RSA-PSS signatures, which remain
 supported. OpenSSL remains development-only.
