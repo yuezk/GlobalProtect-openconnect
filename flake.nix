@@ -298,7 +298,9 @@
             wrapGAppsHook4
           ];
 
-          buildInputs = linuxBuildInputs;
+          # The prebuilt client and service link libhogweed.so.6 from Nettle 3.
+          buildInputs = linuxBuildInputs
+            ++ lib.optional (lib.versionAtLeast pkgs.nettle.version "4") pkgs.nettle_3;
           runtimeDependencies = linuxRuntimeDependencies;
           preFixup = nativeRuntimeWrapping;
           postFixup = installNativeShell nativeShellArchive version;
