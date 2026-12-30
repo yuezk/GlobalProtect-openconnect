@@ -251,7 +251,7 @@ impl<'a> GuiLauncher<'a> {
               let child = loop {
                 service_input.write_all(&[DESKTOP_SWITCH_BEGIN]).await?;
                 pending = true;
-                let channels = super::desktop_launcher::read_channels(service_output,self.version).await?
+                let channels = super::desktop_launcher::read_channels(service_output, self.version, self.channels.log.as_ref()).await?
                   .ok_or_else(|| anyhow::anyhow!("Service closed before issuing the switch channels"))?;
                 let launcher = Self::new(self.version, Arc::new(channels), variant)
                   .mode(GuiLaunchMode::InterfaceSwitch)
@@ -377,7 +377,7 @@ struct RunningGui {
 
 #[cfg(test)]
 mod tests {
-  use std::{fs, os::unix::fs::PermissionsExt};
+  use std::{fs, io::Write, os::unix::fs::PermissionsExt};
 
   use tempfile::TempDir;
 
@@ -448,12 +448,12 @@ mod tests {
   async fn captures_gui_logs_in_the_desktop_log_file_across_restarts() {
     let dir = TempDir::new().unwrap();
     let log_file = dir.path().join("desktop.log");
-    fs::write(&log_file, "[gpservice] started\n").unwrap();
+    fs::write(&log_file, "previous session\n").unwrap();
+    let mut log = super::super::desktop_log::DesktopLog::start(log_file.to_str().unwrap()).unwrap();
+    writeln!(log.stream, "[gpservice] started").unwrap();
     let program = dir.path().join("gui");
-    let launcher = launcher(VERSION, vec![]).envs(HashMap::from([(
-      "GP_LOG_FILE".to_owned(),
-      log_file.to_str().unwrap().to_owned(),
-    )]));
+    let mut launcher = launcher(VERSION, vec![]);
+    Arc::get_mut(&mut launcher.channels).unwrap().log = Some(log.stream.try_clone().unwrap());
     fs::write(
       &program,
       format!("#!/bin/sh\ntest -S /dev/stdin || exit 1\nprintf '[gpgui] initialized\\n' >&2\n"),
@@ -475,6 +475,8 @@ mod tests {
         .unwrap()
         .success()
     );
+    drop(launcher);
+    log.finish().await.unwrap();
     assert_eq!(
       fs::read_to_string(log_file).unwrap(),
       "[gpservice] started\n[gpgui] initialized\n[gpgui] initialized\n"

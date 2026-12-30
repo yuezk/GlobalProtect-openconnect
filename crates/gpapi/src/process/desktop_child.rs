@@ -11,8 +11,6 @@ use anyhow::Context;
 use std::{
   cell::Cell,
   collections::HashMap,
-  fs::OpenOptions,
-  path::PathBuf,
   process::{Command, ExitStatus},
 };
 use tokio_util::sync::CancellationToken;
@@ -29,20 +27,11 @@ pub(super) async fn launch_desktop_child(
   let retry_eligible = interface != Some(GuiVariant::Nsh) && eligible_with_inheritance(&command, envs.is_none());
   let detect_gbm_failure =
     interface == Some(GuiVariant::Tauri) && allows_shared_memory_override(&command, envs.is_none());
-  let log_file = match envs {
-    Some(envs) => envs.get("GP_LOG_FILE").map(PathBuf::from),
-    None => std::env::var_os("GP_LOG_FILE").map(PathBuf::from),
-  };
-  let mut sink: Box<dyn std::io::Write + Send> = match log_file {
-    Some(path) => Box::new(
-      OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .with_context(|| format!("Failed to open GUI log file: {}", path.display()))?,
-    ),
+  let mut sink: Box<dyn std::io::Write + Send> = match &channels.log {
+    Some(stream) => Box::new(stream.try_clone()?),
     None => Box::new(std::io::stderr()),
   };
-  let socket = crate::service::transport::ipc::unix::request(&mut *channels.lock().await)
+  let socket = crate::service::transport::ipc::unix::request(&mut *channels.ipc.lock().await)
     .await
     .context("Failed to obtain a desktop channel")?
     .into_std()?;

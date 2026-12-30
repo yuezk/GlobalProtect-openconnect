@@ -13,6 +13,8 @@ mod desktop_child;
 #[cfg(unix)]
 pub mod desktop_ipc;
 #[cfg(unix)]
+mod desktop_log;
+#[cfg(unix)]
 mod desktop_session_env;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
 pub(crate) mod gui_helper_launcher;

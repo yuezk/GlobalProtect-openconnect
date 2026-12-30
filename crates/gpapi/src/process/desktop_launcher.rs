@@ -1,7 +1,6 @@
 use std::{
   collections::HashMap,
-  fs::{File, OpenOptions},
-  path::Path,
+  os::{fd::OwnedFd, unix::net::UnixStream},
   process::{ExitStatus, Stdio},
   sync::Arc,
 };
@@ -19,10 +18,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::{
   CommandExt,
+  desktop_log::DesktopLog,
   gui_launcher::{GuiLaunchMode, GuiLauncher},
 };
 use crate::gui::DesktopActivation;
-pub type ChildChannels = tokio::sync::Mutex<tokio::net::UnixStream>;
+pub struct ChildChannels {
+  pub(super) ipc: tokio::sync::Mutex<tokio::net::UnixStream>,
+  pub(super) log: Option<UnixStream>,
+}
 
 /// Owns the desktop GUI and its privileged service without leaving the desktop session.
 pub struct DesktopLauncher<'a> {
@@ -110,16 +113,17 @@ impl<'a> DesktopLauncher<'a> {
       uzers::get_effective_uid() != 0,
       "The desktop launcher must not run as root"
     );
-    let (supervisor, service_socket) = std::os::unix::net::UnixStream::pair()?;
+    let (supervisor, service_socket) = UnixStream::pair()?;
     supervisor.set_nonblocking(true)?;
     let (mut output, mut input) = tokio::net::UnixStream::from_std(supervisor)?.into_split();
     let mut command = Command::new_pkexec(binary_paths::gpservice());
     command
       .arg("--desktop-ipc")
-      .stdin(Stdio::from(std::os::fd::OwnedFd::from(service_socket)))
+      .stdin(OwnedFd::from(service_socket))
       .stdout(Stdio::null());
-    if let Some(path) = &self.log_file {
-      command.stderr(Stdio::from(create_log_file(Path::new(path))?));
+    let log = self.log_file.as_deref().map(DesktopLog::start).transpose()?;
+    if let Some(log) = &log {
+      command.stderr(OwnedFd::from(log.stream.try_clone()?));
     }
     let mut service = command.spawn().context("Failed to start the privileged service")?;
     drop(command);
@@ -139,7 +143,7 @@ impl<'a> DesktopLauncher<'a> {
           let channels = tokio::select! {
             biased;
             _ = cancellation.cancelled() => return Ok(()),
-            result = read_channels(&mut output,self.version) => result?,
+            result = read_channels(&mut output, self.version, log.as_ref().map(|log| &log.stream)) => result?,
           };
           let Some(channels) = channels else {
             ensure!(
@@ -264,24 +268,24 @@ impl<'a> DesktopLauncher<'a> {
       }
     }
     let status = service.wait().await?;
+    let log_result = match log {
+      Some(log) => log.finish().await,
+      None => Ok(()),
+    };
     result?;
     ensure!(
       cancelled || status.success(),
       "The privileged service exited with {status}"
     );
+    log_result?;
     Ok(status)
   }
-}
-
-fn create_log_file(path: &Path) -> std::io::Result<File> {
-  // Start a fresh desktop session, then let both processes append without overwriting each other.
-  File::create(path)?;
-  OpenOptions::new().append(true).open(path)
 }
 
 pub(super) async fn read_channels(
   reader: &mut tokio::net::unix::OwnedReadHalf,
   version: &str,
+  log: Option<&UnixStream>,
 ) -> anyhow::Result<Option<ChildChannels>> {
   let mut marker = [0];
   if reader.read(&mut marker).await? == 0 {
@@ -293,7 +297,10 @@ pub(super) async fn read_channels(
   let mut data = vec![0; usize::from(size)];
   stream.read_exact(&mut data).await?;
   ensure!(data == version.as_bytes(), "Service product version mismatch");
-  Ok(Some(ChildChannels::new(stream)))
+  Ok(Some(ChildChannels {
+    ipc: tokio::sync::Mutex::new(stream),
+    log: log.map(UnixStream::try_clone).transpose()?,
+  }))
 }
 #[cfg(test)]
 pub(super) fn test_channels() -> ChildChannels {
@@ -303,12 +310,13 @@ pub(super) fn test_channels() -> ChildChannels {
       let _ = peer.read_u8().await;
     }
   });
-  ChildChannels::new(client)
+  ChildChannels {
+    ipc: tokio::sync::Mutex::new(client),
+    log: None,
+  }
 }
 #[cfg(test)]
 mod tests {
-  use std::io::Write;
-
   use super::*;
 
   #[tokio::test]
@@ -339,21 +347,5 @@ mod tests {
         assert!(result.unwrap())
       }
     }
-  }
-  #[test]
-  fn desktop_log_starts_fresh_and_service_writes_preserve_gui_logs() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("desktop.log");
-    std::fs::write(&path, "previous session\n").unwrap();
-    let mut service = create_log_file(&path).unwrap();
-    writeln!(service, "[gpservice] started").unwrap();
-    let mut gui = OpenOptions::new().append(true).open(&path).unwrap();
-    writeln!(gui, "[gpgui] initialized").unwrap();
-    writeln!(service, "[gpservice] connected").unwrap();
-
-    assert_eq!(
-      std::fs::read_to_string(&path).unwrap(),
-      "[gpservice] started\n[gpgui] initialized\n[gpservice] connected\n"
-    );
   }
 }

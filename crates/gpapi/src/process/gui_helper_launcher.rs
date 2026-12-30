@@ -136,14 +136,14 @@ mod tests {
   #[tokio::test]
   async fn propagates_helper_failure_and_preserves_stderr_in_desktop_log() {
     let dir = tempfile::TempDir::new().unwrap();
-    let channels = crate::process::desktop_launcher::test_channels();
+    let mut channels = crate::process::desktop_launcher::test_channels();
     let path = fixture(&dir, &channels, "printf 'download failed\\n' >&2; exit 23");
     let log = dir.path().join("desktop.log");
-    fs::write(&log, "").unwrap();
-    let envs = HashMap::from([("GP_LOG_FILE".into(), log.to_str().unwrap().into())]);
+    let writer = super::super::desktop_log::DesktopLog::start(log.to_str().unwrap()).unwrap();
+    channels.log = Some(writer.stream.try_clone().unwrap());
     let launcher = GuiHelperLauncher {
       program: path,
-      envs: Some(&envs),
+      envs: None,
       channels: &channels,
       gui_version: None,
       variant: crate::gui::GuiVariant::Tauri,
@@ -152,6 +152,8 @@ mod tests {
     let error = launcher.launch(&CancellationToken::new()).await.unwrap_err();
     assert!(error.to_string().contains("gpgui-helper exited with"), "{error:#}");
     assert!(error.to_string().contains("23"));
+    drop(channels);
+    writer.finish().await.unwrap();
     assert_eq!(fs::read_to_string(log).unwrap(), "download failed\n");
   }
 
