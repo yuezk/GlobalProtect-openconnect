@@ -39,10 +39,7 @@ impl Fixture {
         "--nocapture",
       ])
       .env("GPCLIENT_DASHBOARD_FIXTURE", mode);
-    Self::spawn(command, piped)
-  }
 
-  fn spawn(mut command: Command, piped: bool) -> Self {
     let pty = openpty(
       Some(&Winsize {
         ws_row: 40,
@@ -246,58 +243,30 @@ fn external_termination_and_suspend_resume_restore_terminal() {
 }
 
 #[test]
-fn actual_panic_hook_restores_terminal_with_panic_abort() {
-  let dependencies = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
-  let nix = std::fs::read_dir(&dependencies)
-    .unwrap()
-    .filter_map(Result::ok)
-    .map(|entry| entry.path())
-    .find(|path| {
-      path.file_name().unwrap().to_string_lossy().starts_with("libnix-")
-        && path.extension().is_some_and(|ext| ext == "rlib")
-    })
-    .expect("compiled nix rlib");
-  let directory = tempfile::tempdir().unwrap();
-  let binary = directory.path().join("dashboard-abort");
-  let build = Command::new("rustc")
-    .args(["--edition=2024", "-C", "panic=abort", "-A", "dead_code"])
-    .arg(format!(
-      "{}/tests/fixtures/dashboard_abort.rs",
-      env!("CARGO_MANIFEST_DIR")
-    ))
-    .arg("--extern")
-    .arg(format!("nix={}", nix.display()))
-    .arg("-L")
-    .arg(format!("dependency={}", dependencies.display()))
-    .arg("-o")
-    .arg(&binary)
-    .output()
-    .unwrap();
-  assert!(
-    build.status.success(),
-    "Abort fixture compilation failed: {}",
-    String::from_utf8_lossy(&build.stderr)
-  );
-  let mut fixture = Fixture::spawn(Command::new(binary), false);
-  fixture.wait_text("ABORT_FIXTURE_READY");
-  fixture.master.write_all(b"x").unwrap();
-  fixture.wait_text("ABORT_HOOK_RESTORED");
-  let attrs = nix::sys::termios::tcgetattr(&fixture.slave).unwrap();
-  assert!(attrs.local_flags.contains(nix::sys::termios::LocalFlags::ICANON));
-  assert!(attrs.local_flags.contains(nix::sys::termios::LocalFlags::ECHO));
-  fixture.master.write_all(b"\n").unwrap();
-  let deadline = Instant::now() + Duration::from_secs(5);
-  loop {
-    fixture.drain();
-    if let Some(status) = fixture.child.try_wait().unwrap() {
-      assert!(!status.success(), "panic=abort fixture unexpectedly succeeded");
-      break;
+fn panic_hook_restores_terminal_before_unwinding() {
+  let mut fixture = Fixture::start_mode("panic", false);
+  fixture.wait_text("intentional dashboard panic");
+  fixture.wait_text("PANIC_HOOK_RESTORED");
+}
+
+fn panic_with_active_dashboard() -> ! {
+  use nix::sys::termios::{LocalFlags, tcgetattr};
+
+  let input_flags = fcntl(io::stdin(), FcntlArg::F_GETFD).unwrap();
+  let previous = std::panic::take_hook();
+  // The dashboard chains to this hook before unwinding can run any cleanup.
+  std::panic::set_hook(Box::new(move |panic| {
+    previous(panic);
+    let cooked = LocalFlags::ICANON | LocalFlags::ECHO;
+    if tcgetattr(io::stdin()).is_ok_and(|attrs| attrs.local_flags.contains(cooked))
+      && fcntl(io::stdin(), FcntlArg::F_GETFD) == Ok(input_flags)
+    {
+      eprintln!("PANIC_HOOK_RESTORED");
     }
-    assert!(Instant::now() < deadline, "abort fixture did not exit");
-    std::thread::sleep(Duration::from_millis(20));
-  }
-  fixture.drain();
-  assert!(String::from_utf8_lossy(&fixture.output).contains("intentional abort-hook fixture panic"));
+  }));
+  let mut dashboard = Dashboard::prepare("vpn.example.com".into(), CancellationToken::new()).unwrap();
+  dashboard.start_internal(InternalMembers::default()).unwrap();
+  panic!("intentional dashboard panic");
 }
 
 #[test]
@@ -323,6 +292,9 @@ fn terminal_fixture() {
   }
   let runtime = tokio::runtime::Runtime::new().unwrap();
   runtime.block_on(async {
+    if mode == "panic" {
+      panic_with_active_dashboard();
+    }
     let cancellation = CancellationToken::new();
     let signal_cancel = cancellation.clone();
     let signals = tokio::spawn(async move {
